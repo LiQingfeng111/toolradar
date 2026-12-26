@@ -5,6 +5,11 @@ __pycache__/
 .venv/
 venv/
 
+# .NET shell build output
+apps/shell/bin/
+obj/
+*.user
+
 # Data & runtime state (never commit user data or tokens)
 data/
 *.db

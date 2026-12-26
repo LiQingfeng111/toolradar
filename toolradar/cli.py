@@ -172,10 +172,15 @@ def cmd_download(args) -> int:
 
 
 def cmd_serve(args) -> int:
+    import json as _json
     from . import server
     httpd = server.make_server(port=args.port)
     url = f"http://127.0.0.1:{server.STATE['port']}/#token={server.STATE['token']}"
     print(url, flush=True)
+    # Machine-readable handshake for the C# desktop shell: one JSON line
+    # with port + token, flushed immediately. Human users still see the URL
+    # line above.
+    print(_json.dumps({"port": server.STATE["port"], "token": server.STATE["token"]}), flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import collect, db, detail, downloads, matcher, paths, recommend
+from . import collect, db, detail, downloads, matcher, paths, recommend, scheduler
 from .config import Config
 
 UI_DIR = paths.app_root() / "ui"
@@ -171,7 +171,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"items": collect.quota_status(cfg), "token_source": cfg.token_source()})
             elif path == "/api/status":
                 st = STATE.get("runner").status() if STATE.get("runner") else {"running": False}
-                self._json({"discover": st, "downloads": STATE.get("downloads", {})})
+                sch = STATE.get("scheduler").state if STATE.get("scheduler") else {}
+                self._json({"discover": st, "downloads": STATE.get("downloads", {}), "scheduler": sch})
             elif path == "/api/runs":
                 rows = [dict(r) for r in conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 20")]
                 self._json({"items": rows})
@@ -217,10 +218,11 @@ class Handler(BaseHTTPRequestHandler):
         favs = conn.execute("SELECT COUNT(*) c FROM favorites").fetchone()["c"]
         dls = conn.execute("SELECT COUNT(*) c FROM downloads WHERE status='done'").fetchone()["c"]
         st = STATE.get("runner").status() if STATE.get("runner") else {"running": False}
+        sch = STATE.get("scheduler").state if STATE.get("scheduler") else {}
         self._json({"total_repos": total, "today_count": rec["c"] if rec else 0,
                     "last_date": rec["rec_date"] if rec else "", "favorites": favs,
                     "downloaded": dls, "token_source": cfg.token_source(),
-                    "discover": st})
+                    "discover": st, "scheduler": sch})
 
     def _api_post(self, path: str, body: dict[str, Any]) -> None:
         cfg = Config.load()
@@ -358,10 +360,13 @@ def _repo_out(r: dict[str, Any]) -> dict[str, Any]:
     return r
 
 
-def make_server(port: int = 8765, token: str | None = None) -> ThreadingHTTPServer:
+def make_server(port: int = 8765, token: str | None = None, start_scheduler: bool = True) -> ThreadingHTTPServer:
     db.init()
     STATE["token"] = token if token is not None else secrets.token_urlsafe(24)
     STATE["runner"] = collect.DiscoveryRunner()
+    if start_scheduler:
+        STATE["scheduler"] = scheduler.make_scheduler(STATE["runner"])
+        STATE["scheduler"].start()
     # Port 0 = let the OS pick a free port (avoids the "port in use" failure
     # when another instance or dev server is already running).
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)

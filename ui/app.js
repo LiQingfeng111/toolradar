@@ -7,7 +7,12 @@
  */
 'use strict';
 
-const TOKEN = (location.hash.match(/token=([^&]+)/) || [])[1] || '';
+// The shell can pass the token via the URL fragment (#token=...) or a
+// query parameter (?token=...). Fragments are not sent to the server and
+// are invisible in server logs; query params exist so that a native shell
+// that cannot easily append to the fragment still works.
+const TOKEN = (location.hash.match(/token=([^&]+)/) || [])[1]
+  || (new URLSearchParams(location.search).get('token') || '');
 const state = { view: 'today', items: [], total: 0, query: '', lang: '', config: null };
 
 // ---------- helpers ----------
@@ -281,7 +286,7 @@ function startDownload(fullName, kind, asset) {
               ...(s.result.hints ? [
                 el('div', { class: 'muted', style: 'margin-top:6px', text: '使用说明：' + s.result.hints.hints_path }),
                 ...((s.result.next_steps && s.result.next_steps.length ? s.result.next_steps
-                  : (s.result.hints.commands || []).slice(0, 3)).map(c => el('div', { style: 'font-family:monospace;font-size:12px', text: c }))
+                  : (s.result.hints.commands || []).slice(0, 3)).map(c => el('div', { style: 'font-family:monospace;font-size:12px', text: c })))
               ] : [])));
             box.appendChild(el('div', { class: 'row' },
               el('button', { class: 'btn', onclick: () => { closeModal(); loadToday(); refreshStatus(); } }, '关闭')));
@@ -459,3 +464,13 @@ document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () =>
   renderToday();
   setInterval(() => { if (state.view === 'today') refreshStatus(); }, 5000);
 })();
+
+// Desktop-shell bridge: inside WebView2 (ToolRadar.exe) the native window
+// owns the download folder. The browser shell ignores this button.
+const inShell = !!(window.chrome && window.chrome.webview && window.chrome.webview.postMessage);
+if (inShell) {
+  const statusEl = document.getElementById('status');
+  if (statusEl) {
+    statusEl.appendChild(el('button', { onclick: () => window.chrome.webview.postMessage('open-downloads') }, '打开下载目录'));
+  }
+}

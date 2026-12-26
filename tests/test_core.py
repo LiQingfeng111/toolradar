@@ -140,6 +140,56 @@ class PlaybookTests(unittest.TestCase):
         self.assertIn("npm start", steps[1])
 
 
+class SchedulerTests(unittest.TestCase):
+    def _fresh(self):
+        db.init()
+        conn = db.connect()
+        conn.execute("DELETE FROM meta WHERE k IN ('last_discover_date','last_discover_at')")
+        conn.commit()
+        conn.close()
+
+    def test_not_due_before_hour_and_due_after(self):
+        import time
+        from toolradar.config import Config
+        from toolradar.scheduler import DailyScheduler
+        from toolradar.collect import DiscoveryRunner
+        self._fresh()
+        cfg = Config.load()
+        cfg.data["daily_hour"] = 9
+        cfg.data["daily_minutes_start"] = 9 * 60
+        s = DailyScheduler(DiscoveryRunner())
+        before = time.strptime("2026-12-26 08:00", "%Y-%m-%d %H:%M")
+        at = time.strptime("2026-12-26 09:05", "%Y-%m-%d %H:%M")
+        self.assertFalse(s.is_due(cfg, before, "2026-12-26"))
+        self.assertTrue(s.is_due(cfg, at, "2026-12-26"))
+
+    def test_not_due_after_run_today(self):
+        import time
+        from toolradar.config import Config
+        from toolradar.scheduler import DailyScheduler
+        from toolradar.collect import DiscoveryRunner
+        cfg = Config.load()
+        conn = db.connect()
+        db.set_meta(conn, "last_discover_date", "2026-12-26")
+        conn.commit(); conn.close()
+        s = DailyScheduler(DiscoveryRunner())
+        at = time.strptime("2026-12-26 10:00", "%Y-%m-%d %H:%M")
+        self.assertFalse(s.is_due(cfg, at, "2026-12-26"))
+
+    def test_minute_follows_configured_hour(self):
+        import time
+        from toolradar.config import Config
+        from toolradar.scheduler import DailyScheduler
+        from toolradar.collect import DiscoveryRunner
+        self._fresh()
+        cfg = Config.load()
+        cfg.data["daily_hour"] = 15
+        cfg.data.pop("daily_minutes_start", None)
+        s = DailyScheduler(DiscoveryRunner())
+        t = time.strptime("2026-12-26 15:01", "%Y-%m-%d %H:%M")
+        self.assertTrue(s.is_due(cfg, t, "2026-12-26"))
+
+
 class ConfigTests(unittest.TestCase):
     def test_token_saved_encrypted(self):
         cfg = Config.load()

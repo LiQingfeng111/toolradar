@@ -85,6 +85,8 @@ def run_discovery(cfg: Config | None = None, progress: dict | None = None) -> di
             "UPDATE runs SET finished_at=?, queries_sent=?, fetched=?, added=?, error=? WHERE id=?",
             (db.now_iso(), len(queries), fetched, added, "; ".join(errors)[:1000], run_id),
         )
+        db.set_meta(conn, "last_discover_date", today)
+        db.set_meta(conn, "last_discover_at", db.now_iso())
         conn.commit()
         return {"added": added, "fetched": fetched, "scored": scored, "queries": len(queries),
                 "errors": errors, "run_id": run_id, "today": today}

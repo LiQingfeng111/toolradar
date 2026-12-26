@@ -69,9 +69,11 @@ toolradar/            核心（纯标准库，无 pip 依赖）
   matcher.py          Agent 任务 → 本地工具匹配
   detail.py           README 与 Release 懒加载缓存
   server.py           本地 HTTP API（127.0.0.1 + 每启动随机 token）
-  desktop.py          WinForms 桌面壳
+  scheduler.py        每日定时抓取（到点且当天未跑则触发）
+  desktop.py          桌面壳启动器（调用 apps/shell 的 C# 壳）
   mcp.py              MCP stdio 服务端（自实现 JSON-RPC）
   cli.py              命令行
+apps/shell/           C# WinForms + WebView2 桌面壳（dotnet build）
 ui/                   网页界面（原生 HTML/JS/CSS，无构建）
 tests/                单元测试（python -m unittest discover -s tests）
 docs/ROADMAP.md       待办与进度（含已知限制）
@@ -80,7 +82,8 @@ AGENT_NOTES.md        开发笔记（踩坑记录，给下一个接手的 agent�
 
 ## 为什么这么选
 
-- **Tauri 被换掉**：本机没有 Rust 工具链（只有 Node/Python），装 Rust 会拖慢打通。改成 WinForms 原生窗口（WebView2 路线本机控制器创建报 ERROR_BUSY，见 AGENT_NOTES），界面和 API 完全复用；以后要换 Tauri 只动 `desktop.py`。
+- **桌面壳 = C# WinForms + WebView2**：一份 UI 只维护网页版（`ui/`），桌面只多一个窗口壳。首次构建需要 .NET 8 SDK（运行需要 .NET 8 Desktop Runtime），`dotnet build` 会自动还原 `Microsoft.Web.WebView2`。之前 PowerShell 版失败的原因与修复见 [docs/DECISIONS.md](docs/DECISIONS.md)。
+- **调度在 Python 侧**：`scheduler.py` 随 `serve` 启动，桌面壳/网页壳/MCP 都能用；每天到点且当天未跑会触发一次抓取，用 `last_discover_date` 防重复。
 - **不用 React/构建工具**：当前阶段原生 HTML/JS 已能完成全部交互，省掉 Node 运行时与打包环节。
 - **纯标准库 Python**：不需要 pip 安装，Windows 上装好 Python 就能跑；MCP 用自实现的 stdio JSON-RPC，不引入 SDK 依赖链。
 - **SQLite WAL**：收集器后台写、界面并发读，不互相阻塞。

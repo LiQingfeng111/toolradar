@@ -10,20 +10,34 @@
 - 详情：`detail.py` 懒加载 README + Release 缓存（README 已修复：raw 媒体类型不能按 JSON 解析）。
 - 本地 API：`server.py` 127.0.0.1 + 每启动随机 token（静态页免 token，API 需 token 或同源 Origin）。
 - Web UI：`ui/` 原生 HTML/JS/CSS。已用 Playwright 打开验证：列表、详情弹窗、下载进度、推荐理由、README。
-- 桌面壳：`desktop.py` 纯 WinForms（菜单 + ListView + 底部按钮：详情/下载源码/收藏/忽略/浏览器打开 + 设置）。已验证窗口能显示真实数据（PrintWindow 截图见 `output/winforms_v2.png`）。
+- 每日调度：`scheduler.py`（随 `serve` 启动的守护线程，30 秒一查；到点且 `last_discover_date != 今天` 才触发 `runner.start`；`last_discover_date` 由 `run_discovery` 写入 meta）。实测触发成功：30 个新项目、60 fetched。
+- 桌面壳（第二轮）：`apps/shell/` C# WinForms + 官方 `Microsoft.Web.WebView2` NuGet 包。壳自己起 `python -m toolradar.cli serve --port 0`，读第二行 JSON（端口+token），导航到 `http://127.0.0.1:PORT/#token=TOKEN`。窗口顶部有 返回/刷新/打开下载目录。UI 与网页壳完全同一套。已用 PrintWindow 截图验证真实数据（`output/csharp_shell_fifth.png`）。
+- 桌面壳启动器：`toolradar/desktop.py` 现在只负责找/构建/启动 `apps/shell/bin/Debug/net8.0-windows/ToolRadar.exe`；`ToolRadar.cmd` 也走它。
 - Agent：`mcp.py` 自实现 stdio MCP（initialize/tools/list/tools/call），工具：toolradar_search / toolradar_download / toolradar_list；`matcher.py` 中英同义词 + 字段权重匹配。已用 JSON-RPC 实测三个 call。
 - CLI：`python -m toolradar.cli`：init / discover / list / match / download / detail / assets / favorite / dismiss / config-save / serve / desktop / mcp。
-- 测试：`tests/test_core.py` 10 个用例（资产分类、匹配、评分、Token DPAPI 加密），全过。
-- WebView2 路线的结论见下。
+- 测试：`tests/test_core.py` 15 个用例，全过。
+
+## 第二轮的关键修复（2026-12-26）
+
+1. **WebView2 在 C# 里是好的**：老结论"WebView2 本机不可用"是错的。真相是
+   旧路子（PowerShell 加载 Office 插件里的旧 SDK + 非标准事件流）导致
+   controller 创建 ERROR_BUSY。新建 .NET 8 `dotnet new winforms` + NuGet
+   `Microsoft.Web.WebView2` + 独立 user-data 目录 → 一次成功（探针截图
+   `output/csharp_wv2_probe.png`）。桌面壳已换成这个。
+2. **`ui/app.js` 坏了一个括号**：下载成功提示的 `...(… ? … : …).map(...))`
+   少了闭合，node --check 报 290 行 SyntaxError，导致整个脚本不执行、页面
+   停在"加载中…"。已修。教训：改 `ui/app.js` 后必须 `node --check ui/app.js`。
+3. **`serve` 的握手**：`cli serve` 现在打印两行：第一行是人类可读 URL，
+   第二行是 `{"port": ..., "token": ...}`（`print(..., flush=True)`），壳读第二行。
+4. **壳的 token**：`#token=...` 片段（不进服务端日志）；API 也认
+   `X-ToolRadar-Token` 头；`ui/app.js` 同时兼容 `?token=`。
+5. **壳里"打开下载目录"**：走 `window.chrome.webview.postMessage('open-downloads')`，
+   C# 端调 `/api/health` 拿 `download_dir` 再 `Process.Start`。
 
 ## 关键踩坑记录（已修，别再踩）
 
-1. **WebView2**：环境能创建，但 controller 创建必报 0x800700AA（ERROR_BUSY）。
-   Microsoft 官方 issue #2446 确认是同一 user-data 文件夹对应的浏览器进程仍在
-   /卡住。我们 159 runtime 在本机被系统组件占用着，换新用户目录、显式 browser 路径、
-   WPF、C# 宿主都试过，仍是 busy。**因此桌面壳改成纯 WinForms ListView。**
-   Web UI 仍可用：`python -m toolradar.cli serve` 打印带 token 的地址。
-   如果以后要 WebView2，先确保 runtime 不共享 user data 且无僵尸进程，或者直接用 Tauri。
+1. **WebView2**：见上。不要再用 PowerShell 从 Office 插件 DLL 加载 WebView2。
+   直接用 `apps/shell`（官方 NuGet）。如果以后要换 Tauri，先看 Rust 工具链是否可用。
 2. **README 返回**：`Accept: application/vnd.github.raw+json` 返回正文（不是 JSON），必须按文本解；否则 JSONDecodeError。
 3. **资产匹配**：正则要先匹配 `x86[_-]64 / x64 / amd64`，再匹配 32 位，否则 `x86_64` 被当成 i686（曾把 ripgrep 推荐成 32 位包）。
 4. **Windows PowerShell 的 JSON**：大输出（> 5k）从 native 进程读取时曾被截断导致 ConvertFrom-Json 报 293 错。修复：在 ProcessStartInfo 上设置 `StandardOutputEncoding = UTF8` + WorkingDirectory。所有 CLI→PowerShell 调用都走 `Run-Cli`。
@@ -31,6 +45,8 @@
 6. **DB 锁**：不要在循环里 `db.connect()` 后不 commit/close；`upsert_repo` 前要持有连接并 commit。SQLite WAL + timeout=30 已配。
 7. **端口**：`desktop`/`serve` 传 0 让系统选端口（避免 "port in use" 直接崩）。
 8. **WinForms 窗口截图**：桌面会话前台窗口可能是别的应用，用 `PrintWindow`（user32）可截到控件内容；截图脚本见成品终端命令。
+9. **`serve` 进程被杀后**：它的监听 socket 可能残留；测试时先杀进程再确认端口。
+10. **调度器只在进程存活时跑**：`serve` / 桌面壳开着才会检查；应用没开的那天不补跑。
 
 ## 未完成 / 下一步（按优先级）
 
