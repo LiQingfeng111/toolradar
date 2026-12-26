@@ -107,10 +107,24 @@ async function renderToday() {
   // return 0 new items.
   const health = await api('/api/health').catch(() => null);
   if (health) {
-    main.appendChild(el('div', { class: 'muted', style: 'margin-bottom:8px' },
-      `数据目录：${health.home} · Token：${health.token_source === 'saved' ? '已保存（加密）' : health.token_source === 'env' ? '环境变量' : '未配置'}`,
-      health.token_source === 'none' ? el('button', { class: 'btn', style: 'margin-left:8px',
-        onclick: () => document.querySelector('.tab[data-view=settings]').click() }, '去设置 Token') : null));
+    const tokLabel = health.token_source === 'saved' ? '已保存（加密）' : health.token_source === 'env' ? '环境变量' : '未配置';
+    const bar = el('div', { class: 'muted', style: 'margin-bottom:8px' },
+      `数据目录：${health.home} · Token：${tokLabel}`);
+    if (health.token_source === 'none') {
+      bar.appendChild(el('span', { class: 'badge amber', style: 'margin-left:8px', text: '未配置 Token：搜索限速 10 次/分钟' }));
+      bar.appendChild(el('button', { class: 'btn', style: 'margin-left:8px',
+        onclick: () => document.querySelector('.tab[data-view=settings]').click() }, '去设置 Token'));
+    }
+    main.appendChild(bar);
+    // Rate-limit snapshot (cheap cached call; shows remaining searches).
+    try {
+      const q = await api('/api/quota');
+      if (q && q.search) {
+        bar.appendChild(el('span', { style: 'margin-left:10px' },
+          el('span', { class: 'badge ' + (q.search.remaining > 0 ? 'green' : 'amber'),
+            text: `GitHub 搜索剩余 ${q.search.remaining}/${q.search.limit}` })));
+      }
+    } catch (e) {}
   }
   const bar = el('div', { class: 'toolbar' },
     el('input', { type: 'search', placeholder: '筛选工具（名称/描述）', value: state.query,

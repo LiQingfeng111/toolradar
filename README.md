@@ -12,17 +12,21 @@
 
 ## 快速开始
 
-要求：Windows 10/11、Python 3.10+、Git（下载源码时需要）。无 pip 依赖、无构建步骤。
+**打包版（推荐，不需要装 Python/.NET）**：下载 `ToolRadar-win-x64.zip` 解压后双击 `ToolRadar.exe`。
+需要 WebView2 运行时（Windows 10/11 自带）。
+
+**源码运行**：Windows 10/11、Python 3.10+、Git（下载源码时需要）；构建桌面壳需要 .NET 8 SDK。无 pip 依赖。
 
 ```bat
-ToolRadar.cmd
+build.ps1                 :: PyInstaller 打包 Python 核心 + dotnet publish 桌面壳 → dist/ToolRadar
+ToolRadar.cmd             :: 启动
 ```
 
 首次启动会创建数据目录 `%LOCALAPPDATA%\ToolRadar`（数据库、配置）与下载目录 `%USERPROFILE%\Documents\ToolRadar`。
 在「设置」里填入 GitHub Personal Access Token（只需公开仓库读取权限）；没有 Token 也能用，但搜索配额只有 10 次/分钟，推荐先配。
 
-桌面壳是原生 WinForms 窗口（菜单栏"抓取 / 刷新列表 / 设置" + 列表 + 底部按钮：查看详情/下载、下载源码、收藏、忽略、在浏览器打开）。
-另有一份网页界面：`python -m toolradar.cli serve` 会打印带 token 的地址，浏览器打开即可（与桌面壳共用同一套 API 和数据库）。
+桌面壳是 C# WinForms + WebView2 窗口，加载的就是 `ui/` 那份网页界面（同一套 UI、同一套 API、同一个数据库）。
+另有一份纯网页界面：`python -m toolradar.cli serve` 会打印带 token 的地址，浏览器打开即可。
 
 ### 命令行入口
 
@@ -82,7 +86,7 @@ AGENT_NOTES.md        开发笔记（踩坑记录，给下一个接手的 agent�
 
 ## 为什么这么选
 
-- **桌面壳 = C# WinForms + WebView2**：一份 UI 只维护网页版（`ui/`），桌面只多一个窗口壳。首次构建需要 .NET 8 SDK（运行需要 .NET 8 Desktop Runtime），`dotnet build` 会自动还原 `Microsoft.Web.WebView2`。之前 PowerShell 版失败的原因与修复见 [docs/DECISIONS.md](docs/DECISIONS.md)。
+- **桌面壳 = C# WinForms + WebView2**：一份 UI 只维护网页版（`ui/`），桌面只多一个窗口壳。首次构建需要 .NET 8 SDK，`dotnet build` 会自动还原 `Microsoft.Web.WebView2`。打包版（`build.ps1`）用 PyInstaller 把 Python 核心冻成 `toolradar-core.exe`、用 `dotnet publish` 把壳打成单文件 exe。之前 PowerShell 版失败的原因与修复见 [docs/DECISIONS.md](docs/DECISIONS.md)。
 - **调度在 Python 侧**：`scheduler.py` 随 `serve` 启动，桌面壳/网页壳/MCP 都能用；每天到点且当天未跑会触发一次抓取，用 `last_discover_date` 防重复。
 - **不用 React/构建工具**：当前阶段原生 HTML/JS 已能完成全部交互，省掉 Node 运行时与打包环节。
 - **纯标准库 Python**：不需要 pip 安装，Windows 上装好 Python 就能跑；MCP 用自实现的 stdio JSON-RPC，不引入 SDK 依赖链。

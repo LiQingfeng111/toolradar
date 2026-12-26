@@ -5,6 +5,11 @@
 
 ## 一、已打通并验证（v0.1 基线）
 
+> 2026-12-26 第三轮：完成 #4 无 Token 引导（状态栏 + 配额徽标）、打包发布
+> （PyInstaller + 单文件壳，`build.ps1`，需要时可用自包含 .NET 发布）、
+> GitHub Actions 发版工作流、文件握手。包在 `dist/ToolRadar/`（gitignored，
+> 发版时由 CI 生成 zip）。
+
 | 能力 | 状态 | 验证方式 |
 |---|---|---|
 | GitHub 搜索抓取（多查询模板、去重、入库） | [x] | `cli discover` 真实数据 |
@@ -22,9 +27,9 @@
 ## 二、待办（按优先级）
 
 ### P0 — 装上就能日常用
-- [ ] **桌面壳打包成 exe**：`dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true`，输出到 `dist/`；在 README 写清"需要 .NET 8 Desktop Runtime"。
-- [ ] **桌面壳里的下载目录/设置入口确认**：WebView2 里设置页已能用；壳顶部"打开下载目录"已验证。还需要：下载完成后提示"打开文件夹"（现在只显示路径文本）。
-- [ ] **无 Token 引导**：顶部状态栏已有"Token：未配置 · 去设置 Token"（网页端）；确认在桌面壳里也显示（同一 UI，应该已生效）。
+- [x] **打包发布**：`build.ps1` → PyInstaller 冻 `toolradar-core.exe` + `dotnet publish` 单文件壳 → `dist/ToolRadar/`；默认自包含 .NET 运行时（约 173MB），`-FrameworkDependent` 可产出 ~11MB 但需要 .NET 8 Desktop Runtime；`.github/workflows/release.yml` 在 tag 时自动构建并上传 zip。
+- [ ] **下载完成后给"打开文件夹"**：现在只显示本地路径文本；在结果框里加一个按钮（走 WebView2 消息 `open-downloads` 已有；再传一个 `open-path` 参数/消息即可）。
+- [x] **无 Token 引导**：顶部状态栏显示"Token：未配置 · 搜索限速 10 次/分钟 + 去设置 Token"；有 Token 时显示"GitHub 搜索剩余 N/30"徽标（`/api/quota` 走 `rate_limit` 缓存 120 秒）。已在打包版里验证。
 
 ### P1 — 体验与可信度
 - [ ] **镜像与下载稳健性**：`downloads.py` 的镜像 URL 拼接是 `prefix + 原始 URL`；补一个"镜像返回 HTML 错误页"的明确识别提示（已有 512 字节启发式，需在 UI 里显示是哪条镜像失败）。

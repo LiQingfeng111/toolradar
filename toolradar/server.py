@@ -22,6 +22,33 @@ from pathlib import Path
 from typing import Any
 
 from . import collect, db, detail, downloads, matcher, paths, recommend, scheduler
+
+
+def refresh_quota(cfg: Config) -> dict[str, Any]:
+    """Cheap rate-limit snapshot so the UI can show 'Token: 未配置 / 剩余 N'."""
+    from .github import GitHubClient
+    try:
+        rl = GitHubClient(cfg).rate_limit()
+        res = rl.get("resources") or {}
+        return {
+            "search": res.get("search", {}),
+            "core": res.get("core", {}),
+            "fetched_at": db.now_iso(),
+        }
+    except Exception as e:  # noqa: BLE001
+        return {"error": str(e), "fetched_at": db.now_iso()}
+
+
+def _stale(iso: str, seconds: int) -> bool:
+    """True when a 'YYYY-MM-DDTHH:MM:SS+zzzz' timestamp is older than seconds."""
+    if not iso:
+        return True
+    try:
+        import time as _t
+        t = _t.mktime(_t.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S"))
+        return (_t.time() - t) > seconds
+    except Exception:
+        return True
 from .config import Config
 
 UI_DIR = paths.app_root() / "ui"
@@ -141,7 +168,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/health":
                 self._json({"ok": True, "version": "0.1.0", "token_source": cfg.token_source(),
                             "home": str(paths.home()), "download_dir": cfg.target_dir,
-                            "running": bool(STATE.get("runner") and STATE["runner"].status()["running"])})
+                            "running": bool(STATE.get("runner") and STATE["runner"].status()["running"]),
+                            "scheduler": STATE.get("scheduler").state if STATE.get("scheduler") else {},
+                            "quota": STATE.get("quota") or {}})
             elif path == "/api/recommendations":
                 self._recommendations(q)
             elif path == "/api/repo":
@@ -169,6 +198,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"items": [_repo_out(r) for r in rows]})
             elif path == "/api/quota-check":
                 self._json({"items": collect.quota_status(cfg), "token_source": cfg.token_source()})
+            elif path == "/api/quota":
+                # Cheap cached rate-limit snapshot for the status bar.
+                q = STATE.get("quota") or {}
+                if not q or _stale(q.get("fetched_at", ""), 120):
+                    q = refresh_quota(cfg)
+                    STATE["quota"] = q
+                self._json(q)
             elif path == "/api/status":
                 st = STATE.get("runner").status() if STATE.get("runner") else {"running": False}
                 sch = STATE.get("scheduler").state if STATE.get("scheduler") else {}

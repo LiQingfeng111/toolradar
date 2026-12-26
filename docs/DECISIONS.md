@@ -73,6 +73,18 @@ Python 内置网页壳。本机没有 Rust，装了会拖慢打通。
 **为什么**：自动执行用户不认识的代码风险太高；"告诉用户怎么用"已经完成
 承诺。风险：用户多点一步。
 
+## ADR-007 打包：PyInstaller sidecar + 自包含单文件壳
+
+**问题**：用户不该装 Python 或 .NET 才能用。
+
+**决定**：
+- Python 核心用 PyInstaller 冻成一个 `toolradar-core.exe`（`--serve` / `--mcp` 两种模式，`ui/` 作为数据打包进去）。
+- C# 壳 `dotnet publish -r win-x64 --self-contained true -p:PublishSingleFile=true` → `ToolRadar.exe`（约 155MB）。
+- 壳优先用同目录的 `toolradar-core.exe`（打包态），找不到才回退 `python -m toolradar.cli serve`（开发态）。
+- 握手：壳给 sidecar 一个临时文件路径（`TOOLRADAR_HANDSHAKE`），sidecar 原子写 `{port, token}`；比解析 stdout 更稳（打包 exe 的控制台管道不可靠）。
+
+**连锁反应**：包 ~173MB（自包含 .NET 的代价）；`-FrameworkDependent` 选项可出 ~11MB 的包但需要 .NET 8 Desktop Runtime。CI（release.yml）在 tag 时自动构建出 zip。
+
 ## ADR-006 Agent 集成：MCP stdio 为主体，CLI 兜底
 
 **决定**：自实现 MCP stdio（JSON-RPC），工具 `toolradar_search` /

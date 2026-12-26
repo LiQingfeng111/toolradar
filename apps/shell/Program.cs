@@ -70,11 +70,28 @@ public static class Program
         port = 0; token = ""; error = "";
         try
         {
+            // Prefer the bundled sidecar (toolradar-core.exe next to this
+            // exe) so packaged users don't need Python. Dev fallback:
+            // `python -m toolradar.cli serve` against the repo root.
+            var bundled = Path.Combine(AppContext.BaseDirectory, "toolradar-core.exe");
+            string fileName, arguments, workDir;
+            if (File.Exists(bundled))
+            {
+                fileName = bundled;
+                arguments = "--serve";
+                workDir = AppContext.BaseDirectory;
+            }
+            else
+            {
+                fileName = "python";
+                arguments = "-m toolradar.cli serve --port 0";
+                workDir = _repoRoot;
+            }
             var psi = new ProcessStartInfo
             {
-                FileName = "python",
-                Arguments = "-m toolradar.cli serve --port 0",
-                WorkingDirectory = _repoRoot,
+                FileName = fileName,
+                Arguments = arguments,
+                WorkingDirectory = workDir,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
@@ -90,25 +107,43 @@ public static class Program
             var home = Environment.GetEnvironmentVariable("TOOLRADAR_HOME");
             if (!string.IsNullOrEmpty(home))
                 psi.Environment["TOOLRADAR_HOME"] = home;
-            _server = Process.Start(psi);
-            if (_server == null) { error = "python 未启动"; return false; }
 
-            // Handshake line: first line is the human URL, second line is JSON.
-            var deadline = DateTime.UtcNow.AddSeconds(20);
+            // File-based handshake: we hand the sidecar a private path and it
+            // writes {port, token} there atomically. No stdout parsing, no
+            // blocking reads (the packaged exe and pipes are both happier).
+            var hs = Path.Combine(Path.GetTempPath(),
+                $"toolradar-{Environment.ProcessId}-{Guid.NewGuid():N}.json");
+            psi.Environment["TOOLRADAR_HANDSHAKE"] = hs;
+            _server = Process.Start(psi);
+            if (_server == null) { error = "后端进程未启动"; return false; }
+
+            var deadline = DateTime.UtcNow.AddSeconds(25);
             while (DateTime.UtcNow < deadline)
             {
-                var line = _server.StandardOutput.ReadLine();
-                if (line == null) break;
-                line = line.Trim();
-                if (line.StartsWith("{"))
+                if (File.Exists(hs))
                 {
-                    using var doc = JsonDocument.Parse(line);
-                    port = doc.RootElement.GetProperty("port").GetInt32();
-                    token = doc.RootElement.GetProperty("token").GetString() ?? "";
-                    return port > 0 && token.Length > 0;
+                    try
+                    {
+                        var txt = File.ReadAllText(hs).Trim();
+                        if (txt.Length > 0)
+                        {
+                            using var doc = JsonDocument.Parse(txt);
+                            port = doc.RootElement.GetProperty("port").GetInt32();
+                            token = doc.RootElement.GetProperty("token").GetString() ?? "";
+                            try { File.Delete(hs); } catch { }
+                            if (port > 0 && token.Length > 0) return true;
+                        }
+                    }
+                    catch { /* partial write; retry */ }
                 }
+                if (_server.HasExited)
+                {
+                    error = "后端进程提前退出：" + _server.StandardError.ReadToEnd().Trim();
+                    return false;
+                }
+                Thread.Sleep(100);
             }
-            error = "等待后端握手超时。请确认已安装 Python 3.10+ 并能在命令行运行 python -m toolradar.cli。";
+            error = "等待后端握手超时。请确认已安装 Python 3.10+，或使用打包版（toolradar-core.exe）。";
             return false;
         }
         catch (Exception ex)

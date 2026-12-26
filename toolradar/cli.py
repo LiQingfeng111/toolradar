@@ -173,13 +173,19 @@ def cmd_download(args) -> int:
 
 def cmd_serve(args) -> int:
     import json as _json
+    import os as _os
     from . import server
     httpd = server.make_server(port=args.port)
     url = f"http://127.0.0.1:{server.STATE['port']}/#token={server.STATE['token']}"
+    handshake = _os.environ.get("TOOLRADAR_HANDSHAKE", "")
+    if handshake:
+        # Desktop shell handshake: write {port, token} to a file atomically so
+        # the shell never has to block on our stdout (packaged exe, pipes, ...).
+        tmp = handshake + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            _json.dump({"port": server.STATE["port"], "token": server.STATE["token"]}, f)
+        _os.replace(tmp, handshake)
     print(url, flush=True)
-    # Machine-readable handshake for the C# desktop shell: one JSON line
-    # with port + token, flushed immediately. Human users still see the URL
-    # line above.
     print(_json.dumps({"port": server.STATE["port"], "token": server.STATE["token"]}), flush=True)
     try:
         httpd.serve_forever()
