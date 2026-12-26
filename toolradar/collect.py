@@ -105,6 +105,11 @@ def run_discovery(cfg: Config | None = None, progress: dict | None = None) -> di
         db.set_meta(conn, "last_discover_date", today)
         db.set_meta(conn, "last_discover_at", db.now_iso())
         conn.commit()
+        try:
+            from . import cache as _cache
+            _cache.FEED_CACHE.invalidate()
+        except Exception:
+            pass
         return {"added": added, "fetched": fetched, "scored": scored, "queries": len(queries),
                 "errors": errors, "run_id": run_id, "today": today}
     finally:

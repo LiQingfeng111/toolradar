@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import collect, db, detail, downloads, matcher, paths, recommend, scheduler, search as _search, updates as _updates
+from . import cache, collect, db, detail, downloads, matcher, paths, recommend, scheduler, search as _search, updates as _updates
 from .github import GitHubClient, GitHubError, normalize_search_item
 
 
@@ -253,6 +253,20 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _cached_feed(self, conn, cfg: Config, sort: str, limit: int, offset: int,
+                     seen: set[str], search: str) -> dict[str, Any]:
+        """Feed response cache (TTL 45s): the same page is not re-ranked on
+        every poll. Keys include everything that changes the answer."""
+        key = "feed:%s:%s:%s:%s:%s" % (sort, limit, offset, ",".join(sorted(seen))[:200], search)
+        hit = cache.FEED_CACHE.get(key)
+        if hit is not None:
+            return hit
+        res = recommend.recommend_feed(conn, cfg.data, sort=sort, limit=limit,
+                                       offset=offset, seen=seen, search=search)
+        res["items"] = [_repo_out(r) for r in res["items"]]
+        cache.FEED_CACHE.set(key, res, ttl=cache.TTL_FEED)
+        return res
+
     def _record_impressions(self, conn, items: list[dict[str, Any]]) -> None:
         """Record today's exposures (for the 'seen but not clicked' signal)."""
         day = time.strftime("%Y-%m-%d")
@@ -323,19 +337,26 @@ class Handler(BaseHTTPRequestHandler):
         offset = int(q.get("offset") or 0)
         seen = {x for x in (q.get("seen") or "").split(",") if x}
         search = (q.get("search") or "").strip()
+        nocache = q.get("nocache") == "1"
         if sort == "profile":
-            res = recommend.recommend_feed(conn, cfg.data, sort="profile", limit=limit,
-                                           offset=offset, seen=seen, search=search)
-            res["items"] = [_repo_out(r) for r in res["items"]]
+            if nocache:
+                res = recommend.recommend_feed(conn, cfg.data, sort="profile", limit=limit,
+                                               offset=offset, seen=seen, search=search)
+                res["items"] = [_repo_out(r) for r in res["items"]]
+            else:
+                res = self._cached_feed(conn, cfg, "profile", limit, offset, seen, search)
+            self._record_impressions(conn, res["items"])
+            self._json(res)
+            return
+        if sort in ("daily", "weekly", "monthly", "classic"):
+            res = self._cached_feed(conn, cfg, sort, limit, offset, seen, search)
             self._record_impressions(conn, res["items"])
             self._json(res)
             return
         if sort == "random":
             # Slot-machine style "refresh": shuffle the *candidate pool* so
-            # every pull is a fresh roll, not a rotation of the top 8.
-            # Excludes dismissed/archived/fork; seen is still honoured by the
-            # client (it asks for a new page when the first screen is empty).
-            import random as _random
+            # every pull is a fresh roll. This route must bypass the cache:
+            # a cached random page would return the same order twice.
             res = recommend.recommend_feed(conn, cfg.data, sort="random", limit=limit,
                                            offset=offset, seen=seen, search=search)
             res["items"] = [_repo_out(r) for r in res["items"]]
@@ -441,6 +462,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"started": ok})
         elif path == "/api/config":
             self._update_config(cfg, body)
+            cache.FEED_CACHE.invalidate()
             # Saving a preference means "next fetch should follow it": kick a
             # background discovery run when the request carries `refetch`.
             started = False
@@ -462,6 +484,7 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 conn.close()
             recommend.recompute(db.connect(), cfg.data)
+            cache.FEED_CACHE.invalidate()
             self._json({"ok": True})
         elif path == "/api/feedback":
             full = body.get("full_name", "")
@@ -488,6 +511,7 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 conn.close()
             recommend.recompute(db.connect(), cfg.data)
+            cache.FEED_CACHE.invalidate()
             self._json({"ok": True})
         elif path == "/api/updates/seen":
             _updates.mark_seen(str(body.get("full_name") or ""))

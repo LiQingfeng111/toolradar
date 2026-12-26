@@ -190,7 +190,8 @@ async function renderSidebar() {
   const ch = document.getElementById('channels');
   ch.innerHTML = '';
   const channels = [
-    ['foryou', '推荐'], ['week', '本周新星'], ['month', '本月热门'],
+    ['foryou', '推荐'], ['daily', '今日飙升'], ['week', '本周新星'],
+    ['month', '本月热门'], ['classic', '经典'],
   ];
   for (const [id, label] of channels) {
     ch.appendChild(el('button', { class: 'ch' + (state.channel === id ? ' on' : ''),
@@ -223,7 +224,7 @@ async function renderExplore() {
   const main = document.getElementById('main'); main.innerHTML = '';
   const wrap = el('div', {});
   main.appendChild(wrap);
-  const channelTitle = { foryou: '推荐', week: '本周新星', month: '本月热门' }[state.channel] || '探索';
+  const channelTitle = { foryou: '推荐', daily: '今日飙升', week: '本周新星', month: '本月热门', classic: '经典' }[state.channel] || '探索';
   const sorts = [['rising', '正在火'], ['new', '最新'], ['stars', '高星'], ['profile', '懂你'], ['random', '随机']];
   wrap.appendChild(el('div', { class: 'feed-head' },
     el('div', {},
@@ -258,34 +259,35 @@ function resetFeed() {
 }
 async function refreshFeed() {
   // "换一批" must actually produce a *different* batch. A plain reset would
-  // return the same first page, and advancing `offset` with the current
-  // `seen` set yields nothing once the pool is exhausted. The fix: keep the
-  // seen set (so old cards never come back), but when nothing new is left,
-  // ask the server to replenish (background pull) and use a fresh shuffle
-  // (sort=random) so the batch is different anyway.
+  // return the same first page; when the pool is exhausted we fall back to
+  // a shuffled pull. The shuffle MUST bypass the server cache (a cached
+  // random page would return the same order twice — caught by tests).
   const f = state.feed;
-  const before = f.items.length;
   f.items = []; f.offset = 0; f.hasMore = true;
   if (f.grid) f.grid.innerHTML = '';
   if (f.end) f.end.textContent = '';
   await loadFeedPage();
   if (f.items.length === 0) {
-    // pool exhausted for this ordering: switch to a shuffled pull
     state.sort = 'random';
     f.hasMore = true; f.offset = 0;
-    await loadFeedPage();
+    await loadFeedPage(true);
     renderExplore();
   }
   toast('已换一批');
 }
 function channelParams() {
   const p = new URLSearchParams();
-  p.set('sort', state.channel === 'foryou' ? state.sort : 'rising');
-  if (state.channel === 'week') p.set('days', '7');
-  if (state.channel === 'month') p.set('days', '30');
+  // Special columns (daily/weekly/monthly/classic) are their own sort value:
+  // they are star-weighted and deliberately ignore the personal profile.
+  if (state.channel === 'foryou') p.set('sort', state.sort);
+  else if (state.channel === 'week') p.set('sort', 'weekly');
+  else if (state.channel === 'month') p.set('sort', 'monthly');
+  else if (state.channel === 'daily') p.set('sort', 'daily');
+  else if (state.channel === 'classic') p.set('sort', 'classic');
+  else p.set('sort', 'rising');
   return p;
 }
-async function loadFeedPage() {
+async function loadFeedPage(noCache) {
   const f = state.feed;
   if (f.loading || !f.hasMore) return;
   f.loading = true;
@@ -293,6 +295,7 @@ async function loadFeedPage() {
   try {
     const params = channelParams();
     params.set('limit', '24'); params.set('offset', String(f.offset));
+    if (noCache) params.set('nocache', '1');
     if (f.seen.size) params.set('seen', Array.from(f.seen).join(','));
     if (f.query) params.set('search', f.query);
     if (f.offset > 0 && !f.hasMore) {

@@ -368,7 +368,10 @@ def affinity_score(r: dict[str, Any], profile: dict[str, Any], now: datetime | N
     idle = ((now - pushed).total_seconds() / 86400.0) if pushed else 9999.0
     fresh = math.exp(-idle / 45.0)
     no_desc = -0.15 if not (r.get("description") or "").strip() else 0.0
-    score = 0.5 * affinity + 0.25 * pop + 0.15 * fresh + no_desc + 0.12 * _random.random()
+    # Score mix: affinity 55% + star popularity 20% + freshness 12% + jitter.
+    # Stars are a first-class signal (user requirement), not a tie-breaker:
+    # a 50k-star project stays visible even when the profile is cold.
+    score = 0.55 * affinity + 0.20 * pop + 0.12 * fresh + no_desc + 0.10 * _random.random()
     reasons = []
     if affinity > 0.2:
         hit = [tp for tp in topics if profile["topic_w"].get(tp, 0) > 0][:2]
@@ -505,6 +508,13 @@ def recommend_feed(conn, cfg_data: dict[str, Any], sort: str = "rising",
       - rising:  star velocity (unchanged, best for "what is hot right now")
       - new:     newest created_at
       - stars:   most stars
+      - random:  shuffled pool (exploration)
+      - daily / weekly / monthly: **special columns** — curated slices that do
+        NOT depend on the profile: daily = the day's hottest new repos,
+        weekly = "本周新星" (created in 7 days, sorted by velocity),
+        monthly = "本月热门" (created in 30 days, sorted by stars + velocity).
+      - classic: hall of fame — star-weighted all-time, deliberately not
+        profile-personalized.
     """
     import random as _random
     seen = seen or set()
@@ -541,6 +551,20 @@ def recommend_feed(conn, cfg_data: dict[str, Any], sort: str = "rising",
         rows.sort(key=lambda r: -(r.get("stars") or 0))
     elif sort == "random":
         _random.shuffle(rows)
+    elif sort in ("daily", "weekly", "monthly", "classic"):
+        # Special columns: hard-signal slices that ignore personalization so
+        # a new user (cold start) still gets something meaningful, and a
+        # heavy user can always see "the raw hot list" without profile bias.
+        window = {"daily": 1, "weekly": 7, "monthly": 30}.get(sort, 0)
+        if window:
+            rows = [r for r in rows if days(r.get("created_at") or "") <= window]
+            # Channel meaning: stars is the primary signal, velocity is the
+            # tie-breaker. On a star-dominant channel the order must be
+            # explainable ("biggest/newest first"), not an opaque blend.
+            rows.sort(key=lambda r: (-(r.get("stars") or 0), -heat(r)))
+        else:  # classic: all-time hall of fame (stars dominate)
+            rows.sort(key=lambda r: -((r.get("stars") or 0)
+                                      + 50.0 * math.log10(1 + (r.get("forks") or 0))))
     else:  # rising
         rows.sort(key=heat, reverse=True)
     rows = [r for r in rows if r["full_name"] not in seen]
