@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS repos (
     downloaded_at TEXT DEFAULT '',
     download_path TEXT DEFAULT '',
     hints TEXT DEFAULT '[]',       -- serialized hints.json when downloaded
-    dismissed INTEGER DEFAULT 0
+    dismissed INTEGER DEFAULT 0,
+    metadata_refreshed_at TEXT DEFAULT ''  -- last star/activity refresh from GitHub
 );
 CREATE INDEX IF NOT EXISTS idx_repos_rec ON repos(rec_date);
 CREATE INDEX IF NOT EXISTS idx_repos_score ON repos(score);
@@ -117,6 +118,10 @@ def init() -> None:
     conn = connect()
     try:
         conn.executescript(SCHEMA)
+        # Lightweight migration for DBs created before newer columns existed.
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(repos)")}
+        if "metadata_refreshed_at" not in cols:
+            conn.execute("ALTER TABLE repos ADD COLUMN metadata_refreshed_at TEXT DEFAULT ''")
         conn.commit()
     finally:
         conn.close()

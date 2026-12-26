@@ -302,6 +302,17 @@ class Handler(BaseHTTPRequestHandler):
             res["items"] = [_repo_out(r) for r in res["items"]]
             self._json(res)
             return
+        if sort == "random":
+            # Slot-machine style "refresh": shuffle the *candidate pool* so
+            # every pull is a fresh roll, not a rotation of the top 8.
+            # Excludes dismissed/archived/fork; seen is still honoured by the
+            # client (it asks for a new page when the first screen is empty).
+            import random as _random
+            res = recommend.recommend_feed(conn, cfg.data, sort="random", limit=limit,
+                                           offset=offset, seen=seen, search=search)
+            res["items"] = [_repo_out(r) for r in res["items"]]
+            self._json(res)
+            return
         sql = "SELECT * FROM repos WHERE dismissed=0 AND archived=0 AND fork=0"
         args: list[Any] = []
         if search:
@@ -414,11 +425,21 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/feedback":
             full = body.get("full_name", "")
             act = body.get("action", "view")
-            if act not in ("view", "ignore", "dismiss", "favorite", "unfavorite", "download"):
+            if act not in ("view", "ignore", "dismiss", "favorite", "unfavorite", "download", "dwell", "impression"):
                 self._error("bad action", 400)
                 return
             conn = db.connect()
             try:
+                # A dwell event is recorded at most once per repo per 24h
+                # (same guard as Gitube's reading tracker).
+                if act == "dwell":
+                    since = time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(time.time() - 86400))
+                    seen = conn.execute(
+                        "SELECT 1 FROM feedback WHERE full_name=? AND action='dwell' AND created_at>=? LIMIT 1",
+                        (full, since)).fetchone()
+                    if seen:
+                        self._json({"ok": True, "skipped": True})
+                        return
                 db.record_feedback(conn, full, act)
                 if act in ("ignore", "dismiss"):
                     conn.execute("UPDATE repos SET dismissed=1 WHERE full_name=?", (full,))

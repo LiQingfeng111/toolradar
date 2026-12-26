@@ -363,6 +363,11 @@ def diversify(cands: list[dict[str, Any]], size: int) -> list[dict[str, Any]]:
     with 5 candidates / 4 same owner caught two adjacent). We add a hard
     rule: while another owner is available, never place the same owner
     twice in a row or three times in the recent five.
+
+    Why not MMR (the diversity method in synthesis/OpenFeed): MMR needs a
+    similarity matrix over every candidate item and is O(n²); this list is
+    small and the goal here is *presentation* diversity (no wall of one
+    author), not topic coverage, so a cheap penalty is the right tool.
     """
     pool = list(cands)
     picked: list[dict[str, Any]] = []
@@ -394,6 +399,73 @@ def diversify(cands: list[dict[str, Any]], size: int) -> list[dict[str, Any]]:
                 best_i = i
         picked.append(pool.pop(best_i))
     return picked
+
+
+def ensure_fresh(conn, cfg_data: dict[str, Any], now_ts: float | None = None) -> bool:
+    """Background-safe: refresh stale repo metadata from GitHub, capped.
+
+    Feed ranking reads the local DB; if a repo's stars / pushed_at is older
+    than 24h and we haven't checked it today, a cheap background pass
+    refreshes a small batch (N=8). That is how the feed stays current
+    without hitting GitHub on every request.
+    """
+    import threading
+    from . import db as _db
+    from .config import Config
+    from .github import GitHubClient
+
+    if ensure_fresh._lock.acquire(blocking=False) is False:
+        return False
+
+    def _run():
+        try:
+            cfg = Config.load()
+            client = GitHubClient(cfg)
+            c2 = _db.connect()
+            try:
+                import time as _t
+                cutoff = _t.strftime("%Y-%m-%dT%H:%M:%S%z", _t.localtime(_t.time() - 86400))
+                rows = c2.execute(
+                    "SELECT full_name FROM repos WHERE dismissed=0 AND archived=0 AND fork=0 "
+                    "AND (metadata_refreshed_at IS NULL OR metadata_refreshed_at = '' "
+                    "OR metadata_refreshed_at < ?) ORDER BY stars DESC LIMIT 8",
+                    (cutoff,)).fetchall()
+                for row in rows:
+                    try:
+                        r = client.get_repo(row["full_name"])
+                        data = {
+                            "full_name": r.get("full_name", row["full_name"]),
+                            "name": r.get("name"),
+                            "owner": (r.get("owner") or {}).get("login"),
+                            "description": r.get("description"),
+                            "language": r.get("language"),
+                            "topics": r.get("topics") or [],
+                            "stars": r.get("stargazers_count") or 0,
+                            "forks": r.get("forks_count") or 0,
+                            "created_at": r.get("created_at"),
+                            "pushed_at": r.get("pushed_at"),
+                            "html_url": r.get("html_url"),
+                            "archived": r.get("archived") or 0,
+                            "fork": r.get("fork") or 0,
+                        }
+                        _db.upsert_repo(c2, data)
+                        c2.execute("UPDATE repos SET metadata_refreshed_at=? WHERE full_name=?",
+                                   (_db.now_iso(), data["full_name"]))
+                        c2.commit()
+                    except Exception:
+                        continue
+            finally:
+                c2.close()
+        except Exception:
+            pass
+        finally:
+            ensure_fresh._lock.release()
+
+    threading.Thread(target=_run, daemon=True).start()
+    return True
+
+
+ensure_fresh._lock = __import__("threading").Lock()
 
 
 def recommend_feed(conn, cfg_data: dict[str, Any], sort: str = "rising",
@@ -441,6 +513,8 @@ def recommend_feed(conn, cfg_data: dict[str, Any], sort: str = "rising",
         rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
     elif sort == "stars":
         rows.sort(key=lambda r: -(r.get("stars") or 0))
+    elif sort == "random":
+        _random.shuffle(rows)
     else:  # rising
         rows.sort(key=heat, reverse=True)
     rows = [r for r in rows if r["full_name"] not in seen]

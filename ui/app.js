@@ -221,7 +221,7 @@ async function renderExplore() {
   const wrap = el('div', {});
   main.appendChild(wrap);
   const channelTitle = { foryou: '推荐', week: '本周新星', month: '本月热门' }[state.channel] || '探索';
-  const sorts = [['rising', '正在火'], ['new', '最新'], ['stars', '高星'], ['profile', '懂你']];
+  const sorts = [['rising', '正在火'], ['new', '最新'], ['stars', '高星'], ['profile', '懂你'], ['random', '随机']];
   wrap.appendChild(el('div', { class: 'feed-head' },
     el('div', {},
       el('div', { class: 'feed-title' }, channelTitle),
@@ -472,6 +472,31 @@ async function openDetailInner(fullName, force) {
   root.appendChild(el('div', { class: 'section-title' }, 'README（原文）'));
   root.appendChild(el('pre', { class: 'readme', text: (d.readme || '').slice(0, 60000) || (d.readme_error ? '读取失败：' + d.readme_error : '（无 README）') }));
   showModal(root);
+  startDwellTracking(fullName);
+}
+// ---- dwell tracking (KuaiRand "effective play time" idea, Gitube's rule) ----
+// A "read" only counts when the detail modal is open AND the window is
+// visible + focused, for more than 30 seconds; reported once per repo/24h.
+function startDwellTracking(fullName) {
+  stopDwellTracking();
+  const started = performance.now();
+  let active = 0;
+  let last = started;
+  const tick = () => {
+    const now = performance.now();
+    const visible = !document.hidden && document.hasFocus();
+    if (visible) active += now - last;
+    last = now;
+    if (active >= 30000) {
+      stopDwellTracking();
+      api('/api/feedback', { json: { full_name: fullName, action: 'dwell' } }).catch(() => {});
+    }
+  };
+  window._dwellTimer = setInterval(tick, 5000);
+  window._dwellStop = () => clearInterval(window._dwellTimer);
+}
+function stopDwellTracking() {
+  if (window._dwellTimer) { clearInterval(window._dwellTimer); window._dwellTimer = null; }
 }
 function startDownload(fullName, kind, asset) {
   showModal(el('div', { class: 'modal' }, el('h2', {}, '下载 ' + fullName), el('div', { class: 'muted' }, el('span', { class: 'spin' }), ' 准备中…')));
@@ -510,7 +535,7 @@ function showModal(node) {
   const mask = el('div', { class: 'modal-mask', onclick: (e) => { if (e.target === mask) closeModal(); } }, node);
   root.appendChild(mask);
 }
-function closeModal() { document.getElementById('modal-root').innerHTML = ''; }
+function closeModal() { stopDwellTracking(); document.getElementById('modal-root').innerHTML = ''; }
 function closeButton() { return el('button', { class: 'close', title: '关闭', onclick: closeModal }, '×'); }
 
 // ---------- view switching ----------
