@@ -86,7 +86,10 @@ def render_markdown(md: str, full_name: str, branch: str = "main") -> str:
     # HTML, so leaving them shows escaped garbage. Markdown inside the block
     # (images, links) is still processed below.
     md = re.sub(r"</?(?:p|div|center|details|summary|br|hr|table|thead|tbody|tr|td|th|"
-                r"a|img|b|i|strong|em|code|pre|span|h[1-6])\b[^>]*>", "", md)
+                r"a|img|b|i|strong|em|code|pre|span|h[1-6]|picture|source)\b[^>]*>", "", md)
+    # <picture><source media=... srcset=...>...</picture> — the source tags are
+    # stripped above; the inner <img> was stripped too, but if the README used
+    # Markdown images inside it they survive. Empty lines left over are fine.
     lines = md.split("\n")
     out: list[str] = []
     i = 0

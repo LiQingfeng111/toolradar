@@ -551,8 +551,17 @@ async function renderReaderPanel() {
       !r.preview_image ? el('div', { class: 'reader-cover-fallback', text: r.full_name }) : null);
     const body = el('div', { class: 'reader-body' });
     if (r.description) body.appendChild(el('p', { class: 'reader-desc', text: r.description }));
+    // Direct downloads inside the reader: the recommended release asset
+    // (or, when there is no release, the source bundle). No modal hop.
+    const assets = ((rel.assets || [])).filter(a => !a.meta);
+    assets.sort((a, b) => Number(b.recommended) - Number(a.recommended));
+    const best = assets[0];
     body.appendChild(el('div', { class: 'reader-actions' },
-      el('button', { class: 'btn primary', onclick: () => openDetail(full) }, '下载 / 详情'),
+      best
+        ? el('button', { class: 'btn primary', onclick: () => startDownload(full, 'release', best.name) },
+            '下载 ' + best.name.slice(0, 28) + (best.name.length > 28 ? '…' : ''))
+        : el('button', { class: 'btn primary', onclick: () => startDownload(full, 'source', '') }, '下载源码'),
+      el('button', { class: 'btn', onclick: () => openDetail(full) }, '全部资产 / 详情'),
       el('a', { class: 'btn', href: r.html_url, target: '_blank' }, 'GitHub ↗'),
       el('button', { class: 'btn', onclick: readerNext }, '下一个 ↓')));
     body.appendChild(el('div', { class: 'section-title' }, 'README'));
