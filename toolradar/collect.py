@@ -16,29 +16,54 @@ from .config import Config
 from .github import GitHubClient, GitHubError, normalize_search_item
 
 
-def default_queries(cfg: Config) -> list[dict[str, str]]:
+def default_queries(cfg: Config, round_no: int = 0) -> list[dict[str, str]]:
     """Build the daily query list from user prefs + broad defaults.
 
     Preference-driven on purpose: selected interests (24 categories) are
     expanded into their GitHub topics, and each becomes a real search query —
     so saving a preference actually changes *what gets fetched next*, not
     just how the existing pool is re-ranked.
+
+    `round_no` rotates the *filters* between pulls (stars window / created
+    window / sort direction) so "换一批" keeps returning genuinely new items
+    instead of the same 30 results of the same query.
     """
     from . import recommend as _rec  # local import: avoid cycle at module load
     prefs = cfg.prefs
     min_stars = int(prefs.get("min_stars") or 20)
     max_age = int(prefs.get("max_age_days") or 30)
-    since = _iso_days_ago(max_age)
+    # Rotate the window/star band by round so the same query does not return
+    # the same 30 results every time.
+    r = max(0, int(round_no or 0))
+    bands = [
+        "",                      # no extra star filter (broadest)
+        f" stars:>={max(min_stars, 100)}",
+        f" stars:>={max(min_stars, 500)}",
+        " stars:<100",
+    ]
+    band = bands[r % len(bands)]
+    # Rotate the created window too: recent-push / any.
+    window = ""
+    if r % 3 == 1:
+        window = f" pushed:>{_iso_days_ago(max(max_age, 7))}"
+    elif r % 3 == 2:
+        window = f" created:>{_iso_days_ago(max(max_age, 180))}"
+
+    since_base = _iso_days_ago(max_age)
     base = [
-        {"q": f"created:>{since} stars:>{min_stars} pushed:>{since}", "label": "新项目"},
-        {"q": f"created:>{since} stars:>{min_stars} sort:updated", "label": "活跃新项目"},
+        {"q": f"created:>{since_base} stars:>{min_stars} pushed:>{since_base}{band}",
+         "label": f"新项目 · 第{r + 1}轮"},
+        {"q": f"created:>{since_base} stars:>{min_stars} sort:updated{band}",
+         "label": f"活跃新项目 · 第{r + 1}轮"},
     ]
     langs = [str(x) for x in (prefs.get("languages") or []) if str(x).strip()]
     for lang in langs[:3]:
-        base.append({"q": f"language:{lang} created:>{since} stars:>{min_stars}", "label": f"{lang} 新项目"})
+        base.append({"q": f"language:{lang}{window} stars:>{min_stars}{band} sort:stars",
+                     "label": f"{lang} · 第{r + 1}轮"})
     topics = [str(x) for x in (prefs.get("topics") or []) if str(x).strip()]
     for t in topics[:3]:
-        base.append({"q": f"topic:{t} created:>{since} stars:>{min_stars}", "label": f"#{t}"})
+        base.append({"q": f"topic:{t}{window} stars:>{min_stars}{band} sort:stars",
+                     "label": f"#{t} · 第{r + 1}轮"})
 
     # Chosen interest categories -> their GitHub topics as queries.
     for iid in (prefs.get("interests") or [])[:3]:
@@ -47,9 +72,18 @@ def default_queries(cfg: Config) -> list[dict[str, str]]:
             continue
         t = (it["topics"] or [None])[0]
         if t:
-            base.append({"q": f"topic:{t} stars:>{min_stars} pushed:>{since} sort:stars",
-                         "label": f"兴趣：{it['label']}"})
-    return base
+            base.append({"q": f"topic:{t}{window} stars:>{min_stars}{band} sort:stars",
+                         "label": f"兴趣：{it['label']} · 第{r + 1}轮"})
+    # Drop duplicated queries (round rotation can collapse onto the same text
+    # when every prefs field is empty).
+    seen_q: set[str] = set()
+    out = []
+    for q in base:
+        if q["q"] in seen_q:
+            continue
+        seen_q.add(q["q"])
+        out.append(q)
+    return out
 
 
 def _iso_days_ago(days: int) -> str:

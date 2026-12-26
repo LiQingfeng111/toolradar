@@ -223,6 +223,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(res)
             elif path == "/api/feed":
                 self._feed(conn, cfg, q)
+            elif path == "/api/feed/next":
+                # Explicit "next batch" (换一批): pull one fresh search round
+                # from GitHub (current profile-driven queries) and then serve
+                # the next page. Synchronous so the UI gets new data at once.
+                refilled = 0
+                try:
+                    refilled = self._feed_fetch_now(cfg)
+                except Exception:
+                    refilled = 0
+                self._feed(conn, cfg, q)
             elif path == "/api/feed/more":
                 # Pull a fresh batch from GitHub for the current query set and
                 # then serve the next page: keeps the endless feed supplied.
@@ -285,6 +295,44 @@ class Handler(BaseHTTPRequestHandler):
             conn.commit()
         except Exception:
             pass
+
+    def _feed_fetch_now(self, cfg: Config) -> int:
+        """Fetch one search round from GitHub synchronously (used by 换一批).
+
+        Returns the number of newly added repos. Uses the profile-driven
+        query list (`collect.default_queries`), capped to 3 queries so one
+        click never burns the hourly quota.
+        """
+        client = GitHubClient(cfg)
+        conn = db.connect()
+        added = 0
+        try:
+            # Round counter: each "next batch" rotates the query filters so
+            # the same search does not return the same 30 rows forever.
+            try:
+                round_no = int(db.get_meta(conn, "feed_round", "0") or 0) + 1
+            except Exception:
+                round_no = 1
+            db.set_meta(conn, "feed_round", str(round_no))
+            conn.commit()
+            for qq in collect.default_queries(cfg, round_no)[:3]:
+                try:
+                    res = client.search_repositories(qq["q"], per_page=20)
+                except GitHubError:
+                    continue
+                for it in (res.get("items") or []):
+                    r = normalize_search_item(it)
+                    if r["full_name"] and db.upsert_repo(conn, r):
+                        added += 1
+                conn.commit()
+            recommend.recompute(conn, cfg.data)
+            try:
+                cache.FEED_CACHE.invalidate()
+            except Exception:
+                pass
+        finally:
+            conn.close()
+        return added
 
     def _feed_replenish(self, cfg: Config) -> None:
         """Fetch one lightweight batch in the background (fire-and-forget)

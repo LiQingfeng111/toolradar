@@ -258,22 +258,27 @@ function resetFeed() {
   if (f.end) f.end.textContent = '';
 }
 async function refreshFeed() {
-  // "换一批" must actually produce a *different* batch. A plain reset would
-  // return the same first page; when the pool is exhausted we fall back to
-  // a shuffled pull. The shuffle MUST bypass the server cache (a cached
-  // random page would return the same order twice — caught by tests).
+  // "换一批" must actually produce a *different* batch from GitHub, not just
+  // re-order the local pool: call /api/feed/next, which pulls one fresh
+  // search round (profile-driven queries) and then returns the next page.
+  // Fallback: if the network pull fails, re-pull locally (never blank).
   const f = state.feed;
+  toast('正在抓取新一批…');
   f.items = []; f.offset = 0; f.hasMore = true;
   if (f.grid) f.grid.innerHTML = '';
   if (f.end) f.end.textContent = '';
-  await loadFeedPage();
-  if (f.items.length === 0) {
-    state.sort = 'random';
-    f.hasMore = true; f.offset = 0;
-    await loadFeedPage(true);
-    renderExplore();
+  const params = channelParams();
+  params.set('limit', '24'); params.set('offset', '0');
+  try {
+    const data = await api('/api/feed/next?' + params.toString());
+    for (const r of data.items) { f.items.push(r); f.seen.add(r.full_name); if (f.grid) f.grid.appendChild(repoCard(r)); }
+    f.offset = data.offset; f.hasMore = data.has_more;
+    if (f.end) f.end.textContent = f.hasMore ? '' : '— 已经到底了 —';
+    toast('已换一批');
+  } catch (e) {
+    await loadFeedPage();
+    toast('抓取失败，已用本地数据：' + e.message);
   }
-  toast('已换一批');
 }
 function channelParams() {
   const p = new URLSearchParams();
