@@ -1,0 +1,95 @@
+# ToolRadar — GitHub 工具雷达
+
+本地优先的 GitHub 工具发现 / 下载 / 使用说明 / Agent 推荐桌面应用（Windows 优先）。
+**v0.1：技术栈已打通，核心链路可用；开发中，未到发布版。**
+
+## 它解决什么
+
+1. **发现**：按查询模板抓 GitHub 新项目（新项目 + 活跃新项目 + 你的语言/主题偏好），按"新星增速、活跃度、偏好与历史反馈"打分排序，每张卡片给出推荐理由。
+2. **下载**：一键下载 Release 安装包（自动匹配当前平台/架构，镜像回退、SHA-256 校验）或浅克隆源码，**全程显示下载到哪里**。
+3. **看懂**：下载后自动生成 `使用说明.md`：识别技术栈与依赖、本机是否已安装对应运行时、从 README 摘录可用命令、列出压缩包内可执行文件。
+4. **Agent 提醒**：通过本地 MCP 服务 / CLI 暴露 `toolradar_search`，agent 在任务中调用即可拿到相关工具与理由。
+
+## 快速开始
+
+要求：Windows 10/11、Python 3.10+、Git（下载源码时需要）。无 pip 依赖、无构建步骤。
+
+```bat
+ToolRadar.cmd
+```
+
+首次启动会创建数据目录 `%LOCALAPPDATA%\ToolRadar`（数据库、配置）与下载目录 `%USERPROFILE%\Documents\ToolRadar`。
+在「设置」里填入 GitHub Personal Access Token（只需公开仓库读取权限）；没有 Token 也能用，但搜索配额只有 10 次/分钟，推荐先配。
+
+桌面壳是原生 WinForms 窗口（菜单栏"抓取 / 刷新列表 / 设置" + 列表 + 底部按钮：查看详情/下载、下载源码、收藏、忽略、在浏览器打开）。
+另有一份网页界面：`python -m toolradar.cli serve` 会打印带 token 的地址，浏览器打开即可（与桌面壳共用同一套 API 和数据库）。
+
+### 命令行入口
+
+```bat
+python -m toolradar.cli discover                    :: 立即抓取一轮
+python -m toolradar.cli list --limit 20             :: 看当前推荐
+python -m toolradar.cli match "把网页转成 PDF"       :: 看 Agent 会拿到什么
+python -m toolradar.cli download BurntSushi/ripgrep :: 自动选择 Release 或源码
+python -m toolradar.cli serve --port 8765           :: 只起本地 API，打印带 token 的 UI 地址
+python -m toolradar.cli desktop                     :: 桌面窗口
+python -m toolradar.cli mcp                         :: MCP stdio 服务
+```
+
+## Agent 接入（MCP）
+
+把 ToolRadar 加进任意支持 MCP 的客户端（Claude Code、Codex CLI、Cursor、Dsh 等），把 `cwd` 换成你的仓库路径：
+
+```json
+{
+  "mcpServers": {
+    "toolradar": {
+      "command": "python",
+      "args": ["-m", "toolradar.mcp"],
+      "cwd": "C:\\path\\to\\ToolRadar"
+    }
+  }
+}
+```
+
+MCP 工具：`toolradar_search(text, limit)`、`toolradar_download(full_name, kind)`、`toolradar_list(limit)`。
+Claude Code / Codex CLI 也可用 CLI 直连：`python -m toolradar.cli match "<任务>" --limit 3`。
+
+## 目录结构
+
+```
+toolradar/            核心（纯标准库，无 pip 依赖）
+  config.py           配置 + DPAPI 加密 Token
+  db.py               SQLite（WAL）
+  github.py           GitHub REST 客户端（限速重试）
+  collect.py          发现：查询模板 → 去重 → 打分 → 入库
+  recommend.py        偏好模型与评分（含推荐理由）
+  downloads.py        资产匹配 / 镜像下载 / 校验 / 源码克隆 / 使用说明生成
+  playbook.py         下载后的下一步命令（直接运行 / 安装 / 运行）
+  matcher.py          Agent 任务 → 本地工具匹配
+  detail.py           README 与 Release 懒加载缓存
+  server.py           本地 HTTP API（127.0.0.1 + 每启动随机 token）
+  desktop.py          WinForms 桌面壳
+  mcp.py              MCP stdio 服务端（自实现 JSON-RPC）
+  cli.py              命令行
+ui/                   网页界面（原生 HTML/JS/CSS，无构建）
+tests/                单元测试（python -m unittest discover -s tests）
+docs/ROADMAP.md       待办与进度（含已知限制）
+AGENT_NOTES.md        开发笔记（踩坑记录，给下一个接手的 agent）
+```
+
+## 为什么这么选
+
+- **Tauri 被换掉**：本机没有 Rust 工具链（只有 Node/Python），装 Rust 会拖慢打通。改成 WinForms 原生窗口（WebView2 路线本机控制器创建报 ERROR_BUSY，见 AGENT_NOTES），界面和 API 完全复用；以后要换 Tauri 只动 `desktop.py`。
+- **不用 React/构建工具**：当前阶段原生 HTML/JS 已能完成全部交互，省掉 Node 运行时与打包环节。
+- **纯标准库 Python**：不需要 pip 安装，Windows 上装好 Python 就能跑；MCP 用自实现的 stdio JSON-RPC，不引入 SDK 依赖链。
+- **SQLite WAL**：收集器后台写、界面并发读，不互相阻塞。
+
+## 当前状态与已知限制
+
+- 每日自动抓取调度器**尚未接入**（目前是手动「立即抓取」+ 设置里的时间字段）。
+- 桌面壳是精简版：有列表、详情、下载源码、收藏/忽略、设置；**没有**搜索框/筛选/分页（网页壳有）。
+- 未做代码签名；Windows 可能提示未知发布者。
+- 只写了 Windows 桌面壳；跨平台壳尚未实现。
+
+待办清单见 [docs/ROADMAP.md](docs/ROADMAP.md)。

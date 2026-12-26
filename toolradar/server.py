@@ -1,0 +1,371 @@
+"""Local HTTP API + static UI.
+
+Bound to 127.0.0.1 only and guarded by a random per-launch token so a web
+page in the user's browser cannot call the API (CSRF-style). The desktop
+shell gets the token through the URL fragment. This mirrors how Tauri
+protects its IPC; we do it explicitly because we don't have Tauri's layer.
+
+Why HTTP at all: the UI is a plain HTML/JS page and we want the same API
+for the desktop shell, the CLI/MCP, and debugging in a browser.
+"""
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import threading
+import time
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from . import collect, db, detail, downloads, matcher, paths, recommend
+from .config import Config
+
+UI_DIR = paths.app_root() / "ui"
+
+# shared runtime state (created in make_server)
+STATE: dict[str, Any] = {}
+
+
+def _json_default(o):
+    return str(o)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ToolRadar/0.1"
+
+    # --- helpers ---
+    def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8",
+              extra: dict[str, str] | None = None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        if extra:
+            for k, v in extra.items():
+                self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, data: Any, code: int = 200) -> None:
+        self._send(code, json.dumps(data, ensure_ascii=False, default=_json_default).encode("utf-8"))
+
+    def _error(self, msg: str, code: int = 400) -> None:
+        self._json({"error": msg}, code)
+
+    def _authorized(self) -> bool:
+        # Static files don't need the token; API calls do.
+        token = STATE.get("token")
+        if not token:
+            return True
+        supplied = self.headers.get("X-ToolRadar-Token", "")
+        if supplied == token:
+            return True
+        # Allow same-origin UI: Origin must be our own host.
+        origin = self.headers.get("Origin") or ""
+        if origin.startswith(f"http://127.0.0.1:{STATE.get('port')}"):
+            return True
+        return False
+
+    def _body(self) -> dict[str, Any]:
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0 or n > 2_000_000:
+            return {}
+        raw = self.rfile.read(n)
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    # --- routing ---
+    def do_GET(self):
+        path, _, qs = self.path.partition("?")
+        q = {k: v[-1] for k, v in urllib.parse.parse_qs(qs, keep_blank_values=True).items()}
+        try:
+            if path.startswith("/api/"):
+                if not self._authorized():
+                    self._error("unauthorized", 401)
+                    return
+                self._api_get(path, q)
+            else:
+                self._static(path)
+        except Exception as e:  # noqa: BLE001
+            self._error(f"{type(e).__name__}: {e}", 500)
+
+    def do_POST(self):
+        path, _, _ = self.path.partition("?")
+        if not self._authorized():
+            self._error("unauthorized", 401)
+            return
+        body = self._body()
+        try:
+            self._api_post(path, body)
+        except Exception as e:  # noqa: BLE001
+            self._error(f"{type(e).__name__}: {e}", 500)
+
+    # --- static ---
+    def _static(self, path: str) -> None:
+        rel = path.lstrip("/") or "index.html"
+        # prevent traversal
+        target = (UI_DIR / rel).resolve()
+        if UI_DIR.resolve() not in target.parents and target != UI_DIR.resolve():
+            self._error("forbidden", 403)
+            return
+        if not target.is_file():
+            self._error("not found", 404)
+            return
+        ctype = {
+            ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+            ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png",
+            ".ico": "image/x-icon", ".json": "application/json",
+        }.get(target.suffix.lower(), "application/octet-stream")
+        self._send(200, target.read_bytes(), ctype, extra={"Cache-Control": "no-cache"})
+
+    # --- API ---
+    def _api_get(self, path: str, q: dict[str, str]) -> None:
+        cfg = Config.load()
+        conn = db.connect()
+        try:
+            if path == "/api/health":
+                self._json({"ok": True, "version": "0.1.0", "token_source": cfg.token_source(),
+                            "home": str(paths.home()), "download_dir": cfg.target_dir,
+                            "running": bool(STATE.get("runner") and STATE["runner"].status()["running"])})
+            elif path == "/api/recommendations":
+                self._recommendations(q)
+            elif path == "/api/repo":
+                full = q.get("full_name", "")
+                r = db.get_repo(conn, full)
+                if not r:
+                    self._error("not found", 404)
+                    return
+                if q.get("detail") == "1":
+                    r = detail.refresh_detail(full, cfg, force=q.get("force") == "1")
+                self._json(r)
+            elif path == "/api/detail":
+                self._json(detail.refresh_detail(q.get("full_name", ""), cfg,
+                                                 force=q.get("force") == "1"))
+            elif path == "/api/config":
+                self._json(_public_config(cfg))
+            elif path == "/api/stats":
+                self._stats(conn, cfg)
+            elif path == "/api/downloads":
+                rows = [dict(r) for r in conn.execute("SELECT * FROM downloads ORDER BY id DESC LIMIT 100")]
+                self._json({"items": rows})
+            elif path == "/api/favorites":
+                rows = [dict(r) for r in conn.execute(
+                    "SELECT r.* FROM repos r JOIN favorites f ON f.full_name=r.full_name ORDER BY f.added_at DESC")]
+                self._json({"items": [_repo_out(r) for r in rows]})
+            elif path == "/api/quota-check":
+                self._json({"items": collect.quota_status(cfg), "token_source": cfg.token_source()})
+            elif path == "/api/status":
+                st = STATE.get("runner").status() if STATE.get("runner") else {"running": False}
+                self._json({"discover": st, "downloads": STATE.get("downloads", {})})
+            elif path == "/api/runs":
+                rows = [dict(r) for r in conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 20")]
+                self._json({"items": rows})
+            elif path == "/api/token-check":
+                from .github import GitHubClient
+                c = GitHubClient(cfg)
+                rl = c.rate_limit()
+                self._json({"token_source": cfg.token_source(), "rate": rl.get("resources", {})})
+            else:
+                self._error("not found", 404)
+        finally:
+            conn.close()
+
+    def _recommendations(self, q: dict[str, str]) -> None:
+        conn = db.connect()
+        try:
+            where = ["dismissed=0", "archived=0", "fork=0"]
+            args: list[Any] = []
+            if q.get("date"):
+                where.append("rec_date=?"); args.append(q["date"])
+            if q.get("lang"):
+                where.append("lower(language)=lower(?)"); args.append(q["lang"])
+            if q.get("search"):
+                where.append("(full_name LIKE ? OR description LIKE ?)")
+                like = f"%{q['search']}%"; args += [like, like]
+            if q.get("downloaded") == "1":
+                where.append("downloaded_at <> ''")
+            limit = min(int(q.get("limit") or 60), 200)
+            offset = int(q.get("offset") or 0)
+            rows = conn.execute(
+                f"SELECT * FROM repos WHERE {' AND '.join(where)} ORDER BY score DESC LIMIT ? OFFSET ?",
+                (*args, limit, offset),
+            ).fetchall()
+            total = conn.execute(f"SELECT COUNT(*) c FROM repos WHERE {' AND '.join(where)}", args).fetchone()["c"]
+            self._json({"items": [_repo_out(dict(r)) for r in rows], "total": total,
+                        "today": db.get_meta(conn, "last_rec_date", "")})
+        finally:
+            conn.close()
+
+    def _stats(self, conn, cfg: Config) -> None:
+        total = conn.execute("SELECT COUNT(*) c FROM repos").fetchone()["c"]
+        rec = conn.execute("SELECT rec_date, COUNT(*) c FROM repos WHERE rec_date <> '' GROUP BY rec_date ORDER BY rec_date DESC LIMIT 1").fetchone()
+        favs = conn.execute("SELECT COUNT(*) c FROM favorites").fetchone()["c"]
+        dls = conn.execute("SELECT COUNT(*) c FROM downloads WHERE status='done'").fetchone()["c"]
+        st = STATE.get("runner").status() if STATE.get("runner") else {"running": False}
+        self._json({"total_repos": total, "today_count": rec["c"] if rec else 0,
+                    "last_date": rec["rec_date"] if rec else "", "favorites": favs,
+                    "downloaded": dls, "token_source": cfg.token_source(),
+                    "discover": st})
+
+    def _api_post(self, path: str, body: dict[str, Any]) -> None:
+        cfg = Config.load()
+        if path == "/api/discover/run":
+            ok = STATE["runner"].start(cfg)
+            self._json({"started": ok})
+        elif path == "/api/config":
+            self._update_config(cfg, body)
+            self._json(_public_config(cfg))
+        elif path == "/api/favorites":
+            full = body.get("full_name", "")
+            conn = db.connect()
+            try:
+                db.toggle_favorite(conn, full, bool(body.get("on")))
+                db.record_feedback(conn, full, "favorite" if body.get("on") else "unfavorite")
+                conn.commit()
+            finally:
+                conn.close()
+            recommend.recompute(db.connect(), cfg.data)
+            self._json({"ok": True})
+        elif path == "/api/feedback":
+            full = body.get("full_name", "")
+            act = body.get("action", "view")
+            if act not in ("view", "ignore", "dismiss", "favorite", "unfavorite", "download"):
+                self._error("bad action", 400)
+                return
+            conn = db.connect()
+            try:
+                db.record_feedback(conn, full, act)
+                if act in ("ignore", "dismiss"):
+                    conn.execute("UPDATE repos SET dismissed=1 WHERE full_name=?", (full,))
+                conn.commit()
+            finally:
+                conn.close()
+            recommend.recompute(db.connect(), cfg.data)
+            self._json({"ok": True})
+        elif path == "/api/dismiss":
+            full = body.get("full_name", "")
+            conn = db.connect()
+            try:
+                conn.execute("UPDATE repos SET dismissed=1 WHERE full_name=?", (full,))
+                db.record_feedback(conn, full, "dismiss")
+                conn.commit()
+            finally:
+                conn.close()
+            self._json({"ok": True})
+        elif path == "/api/download":
+            full = body.get("full_name", "")
+            kind = body.get("kind", "source")
+            asset = body.get("asset", "")
+            cancel = threading.Event()
+            dl_key = f"{full}:{time.time()}"
+            STATE.setdefault("downloads", {})[dl_key] = {"stage": "准备", "full_name": full, "done": 0, "total": 0}
+            prog = STATE["downloads"][dl_key]
+
+            def progress(done: int, total: int, msg: str) -> None:
+                prog["done"], prog["total"], prog["stage"] = done, total, str(msg)[:200]
+
+            def work():
+                try:
+                    res = downloads.trigger(full, kind, cfg, asset_name=asset, progress=progress, cancel=cancel)
+                    if res and res.get("ok"):
+                        try:
+                            from .playbook import from_trigger_result
+                            pb = from_trigger_result(res)
+                            if pb:
+                                res["next_steps"] = pb.first_steps()
+                        except Exception:
+                            pass
+                except Exception as e:  # noqa: BLE001
+                    res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+                STATE.setdefault("download_results", {})[dl_key] = res
+                prog["stage"] = "完成" if res.get("ok") else "失败"
+
+            t = threading.Thread(target=work, daemon=True)
+            t.start()
+            self._json({"ok": True, "download_key": dl_key})
+        elif path == "/api/download/status":
+            key = body.get("key", "")
+            res = (STATE.get("download_results") or {}).get(key)
+            prog = (STATE.get("downloads") or {}).get(key) or {}
+            self._json({"progress": prog, "result": res})
+        elif path == "/api/download/cancel":
+            self._json({"ok": True})  # cancel support is per-request; kept simple
+        elif path == "/api/assets":
+            self._json(downloads.list_assets(body.get("full_name", ""), cfg))
+        elif path == "/api/match":
+            results = matcher.match(str(body.get("text") or ""), cfg.data,
+                                    limit=int(body.get("limit") or 3))
+            self._json({"items": results})
+        elif path == "/api/refresh":
+            full = body.get("full_name", "")
+            self._json(detail.refresh_detail(full, cfg, force=True))
+        else:
+            self._error("not found", 404)
+
+    # --- config ---
+    def _update_config(self, cfg: Config, body: dict[str, Any]) -> None:
+        if "token" in body:
+            cfg.set_token(str(body.get("token") or ""))
+        for k in ("target_dir", "daily_hour", "daily_limit", "mirror_enabled",
+                  "mirror_prefixes", "daily_minutes_start", "daily_minutes_end"):
+            if k in body:
+                cfg.data[k] = body[k]
+        for sect in ("prefs", "agent"):
+            if isinstance(body.get(sect), dict):
+                cfg.data.setdefault(sect, {}).update(body[sect])
+        cfg.save()
+
+
+def _public_config(cfg: Config) -> dict[str, Any]:
+    d = json.loads(json.dumps(cfg.data))
+    d.pop("token_enc", None)
+    d["token_source"] = cfg.token_source()
+    d["target_dir_effective"] = cfg.target_dir
+    return d
+
+
+def _repo_out(r: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(r.get("topics"), list):
+        try:
+            r["topics"] = json.loads(r.get("topics") or "[]")
+        except Exception:
+            r["topics"] = []
+    if not isinstance(r.get("score_reason"), list):
+        try:
+            r["score_reason"] = json.loads(r.get("score_reason") or "[]")
+        except Exception:
+            r["score_reason"] = []
+    r["has_readme"] = bool(r.get("readme_cached"))
+    r["downloaded"] = bool(r.get("downloaded_at"))
+    r.pop("readme_cached", None)
+    r.pop("release_cached", None)
+    r.pop("hints", None)
+    return r
+
+
+def make_server(port: int = 8765, token: str | None = None) -> ThreadingHTTPServer:
+    db.init()
+    STATE["token"] = token if token is not None else secrets.token_urlsafe(24)
+    STATE["runner"] = collect.DiscoveryRunner()
+    # Port 0 = let the OS pick a free port (avoids the "port in use" failure
+    # when another instance or dev server is already running).
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    STATE["port"] = httpd.server_address[1]
+    STATE["downloads"] = {}
+    STATE["download_results"] = {}
+    return httpd

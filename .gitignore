@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Data & runtime state (never commit user data or tokens)
+data/
+*.db
+*.db-wal
+*.db-shm
+config.json
+*.log
+
+# Reference clones (read-only local copies for study, not part of the project)
+_ref/
+
+# Test / screenshot artifacts
+output/
+.playwright-cli/
+
+# OS noise
+Thumbs.db
+.DS_Store

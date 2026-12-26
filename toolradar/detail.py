@@ -1,0 +1,72 @@
+"""Project detail: lazy-load README + release assets, cache in SQLite.
+
+Why cache in DB (not disk files): README text for 2000 repos is only a few
+MB, and having it in the same row makes the matcher's README-based matching
+work without extra I/O. We cap README size to keep the DB small.
+"""
+from __future__ import annotations
+
+import json
+import time
+from typing import Any
+
+from . import db, downloads
+from .config import Config
+from .github import GitHubClient, GitHubError
+
+README_CAP = 120_000
+
+
+def refresh_detail(full_name: str, cfg: Config, force: bool = False) -> dict[str, Any]:
+    conn = db.connect()
+    try:
+        repo = db.get_repo(conn, full_name)
+        if not repo:
+            return {"error": "not found"}
+        now = time.time()
+        try:
+            fetched_at = float(repo.get("readme_fetched_at") or 0)
+        except ValueError:
+            fetched_at = 0.0
+        if not force and repo.get("readme_cached") and now - fetched_at < 3600:
+            readme = repo["readme_cached"]
+            readme_error = ""
+        else:
+            client = GitHubClient(cfg)
+            try:
+                readme = client.get_readme(full_name)[:README_CAP]
+                readme_error = ""
+            except GitHubError as e:
+                readme = repo.get("readme_cached") or ""
+                readme_error = str(e)
+            if readme or not repo.get("readme_cached"):
+                conn.execute("UPDATE repos SET readme_cached=?, readme_fetched_at=? WHERE full_name=?",
+                             (readme, db.now_iso(), full_name))
+                conn.commit()
+                repo["readme_cached"] = readme
+
+        # release assets (cached ~10 min)
+        rel = None
+        if repo.get("release_cached"):
+            try:
+                rel = json.loads(repo["release_cached"])
+            except Exception:
+                rel = None
+        if force or rel is None or now - (_epoch(repo.get("release_fetched_at"))) > 600:
+            rel = downloads.list_assets(full_name, cfg)
+            conn.execute("UPDATE repos SET release_cached=?, release_fetched_at=? WHERE full_name=?",
+                         (json.dumps(rel, ensure_ascii=False), db.now_iso(), full_name))
+            conn.commit()
+        return {"repo": db.get_repo(conn, full_name), "readme": readme,
+                "readme_error": readme_error, "release": rel, "fetched_at": db.now_iso()}
+    finally:
+        conn.close()
+
+
+def _epoch(iso: str | None) -> float:
+    if not iso:
+        return 0.0
+    try:
+        return time.mktime(time.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S"))
+    except Exception:
+        return 0.0
