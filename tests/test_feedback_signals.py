@@ -1,4 +1,4 @@
-"""Tests for the newly ported Kuaishou/Gitube signals:
+﻿"""Tests for the newly ported Kuaishou/Gitube signals:
 - dwell feedback is recorded once per repo per 24h
 - random sort returns a shuffled (not fixed) candidate list
 - profile ranking uses the time-decayed feedback weights
@@ -27,16 +27,22 @@ _TOKEN = server.STATE["token"]
 _PORT = server.STATE["port"]
 
 
+def _refresh_token():
+    """`server.STATE` is process-global: another test module's make_server
+    call can replace it after ours starts. Resolve the token at call time."""
+    return server.STATE.get("token") or _TOKEN
+
+
 def _post(path, body):
     req = urllib.request.Request(
         f"http://127.0.0.1:{_PORT}{path}", data=json.dumps(body).encode(),
-        headers={"X-ToolRadar-Token": _TOKEN, "Content-Type": "application/json"})
+        headers={"X-ToolRadar-Token": _refresh_token(), "Content-Type": "application/json"})
     return json.loads(urllib.request.urlopen(req).read())
 
 
 def _get(path):
     req = urllib.request.Request(f"http://127.0.0.1:{_PORT}{path}",
-                                 headers={"X-ToolRadar-Token": _TOKEN})
+                                 headers={"X-ToolRadar-Token": _refresh_token()})
     return json.loads(urllib.request.urlopen(req).read())
 
 
@@ -83,3 +89,4 @@ class FeedbackSignalTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
