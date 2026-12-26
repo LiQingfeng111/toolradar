@@ -210,6 +210,9 @@ async function renderSidebar() {
         if (set.has(it.id)) set.delete(it.id); else set.add(it.id);
         state.selectedInterests = Array.from(set);
         await api('/api/config', { json: { prefs: { interests: state.selectedInterests } } });
+        // A preference change means "the next fetch follows this": ask the
+        // server to start a preference-driven discovery in the background.
+        try { await api('/api/discover/run', { json: {} }); } catch (e) {}
         renderSidebar();
       } }, it.label));
   }
@@ -441,12 +444,14 @@ async function renderSettings() {
 }
 async function savePrefs() {
   const split = (s) => s.split(/[,，]/).map(x => x.trim()).filter(Boolean);
-  await api('/api/config', { json: {
+  const res = await api('/api/config', { json: {
+    refetch: true,
     daily_limit: parseInt(document.getElementById('pref-limit').value || '60', 10),
     daily_hour: parseInt(document.getElementById('pref-hour').value || '9', 10),
     prefs: { languages: split(document.getElementById('pref-langs').value), topics: split(document.getElementById('pref-topics').value),
       min_stars: parseInt(document.getElementById('pref-stars').value || '20', 10), max_age_days: parseInt(document.getElementById('pref-age').value || '30', 10) } } });
-  toast('已保存偏好');
+  toast(res.refetch_started ? '已保存偏好，正在按偏好抓取…' : '已保存偏好');
+  refreshStatus();
 }
 
 // ---------- detail modal ----------
@@ -563,10 +568,26 @@ function switchView(view) {
   (views[view] || renderExplore)();
 }
 document.querySelectorAll('.nav-item').forEach(t => t.addEventListener('click', () => switchView(t.dataset.view)));
-document.getElementById('search-btn').addEventListener('click', () => {
+document.getElementById('search-btn').addEventListener('click', async () => {
   state.feed.query = document.getElementById('search').value.trim();
-  resetFeed(); switchView('explore');
+  resetFeed();
+  switchView('explore');
+  if (state.feed.query) await renderSearchResults(state.feed.query);
 });
+async function renderSearchResults(q) {
+  const main = document.getElementById('main');
+  const rows = (await api('/api/search?q=' + encodeURIComponent(q) + '&limit=30')).items || [];
+  main.innerHTML = '';
+  main.appendChild(el('div', { class: 'feed-head' },
+    el('div', { class: 'feed-title' }, '搜索：' + q),
+    el('div', { class: 'feed-sub' }, rows.length + ' 个结果'),
+    el('button', { class: 'btn', style: { marginLeft: 'auto' }, onclick: () => {
+      state.feed.query = ''; switchView('explore');
+    } }, '清除搜索')));
+  const grid = el('div', { class: 'grid' });
+  main.appendChild(grid);
+  for (const r of rows) grid.appendChild(repoCard(r));
+}
 document.getElementById('search').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { document.getElementById('search-btn').click(); }
 });

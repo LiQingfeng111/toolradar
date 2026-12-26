@@ -64,6 +64,14 @@ CREATE TABLE IF NOT EXISTS feedback (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_feedback_repo ON feedback(full_name);
+-- impressions: what the user actually saw (one row per repo per day).
+-- Used for weak negative signal: seen-but-never-clicked means "less useful".
+CREATE TABLE IF NOT EXISTS impressions (
+    full_name TEXT NOT NULL,
+    day TEXT NOT NULL,
+    shown_at TEXT NOT NULL,
+    PRIMARY KEY (full_name, day)
+);
 CREATE TABLE IF NOT EXISTS downloads (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     full_name TEXT NOT NULL,

@@ -204,6 +204,11 @@ def cmd_mcp(args) -> int:
     return mcp.main()
 
 
+def cmd_hook(args) -> int:
+    from . import agent_hook
+    return agent_hook.main(args.rest)
+
+
 def cmd_eval(args) -> int:
     from . import eval as _eval
     return _eval.main(["--json"] if args.json else [])
@@ -233,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
     a = sub.add_parser("serve"); a.add_argument("--port", type=int, default=8765); a.set_defaults(func=cmd_serve)
     a = sub.add_parser("desktop"); a.add_argument("--port", type=int, default=8765); a.set_defaults(func=cmd_desktop)
     sub.add_parser("mcp").set_defaults(func=cmd_mcp)
+    a = sub.add_parser("hook"); a.add_argument("rest", nargs="*"); a.set_defaults(func=cmd_hook)
     a = sub.add_parser("eval"); a.add_argument("--json", action="store_true"); a.set_defaults(func=cmd_eval)
     sub.add_parser("eval-seed").set_defaults(func=cmd_eval_seed)
     args = p.parse_args(argv)

@@ -17,7 +17,14 @@ from .github import GitHubClient, GitHubError, normalize_search_item
 
 
 def default_queries(cfg: Config) -> list[dict[str, str]]:
-    """Build the daily query list from user prefs + broad defaults."""
+    """Build the daily query list from user prefs + broad defaults.
+
+    Preference-driven on purpose: selected interests (24 categories) are
+    expanded into their GitHub topics, and each becomes a real search query —
+    so saving a preference actually changes *what gets fetched next*, not
+    just how the existing pool is re-ranked.
+    """
+    from . import recommend as _rec  # local import: avoid cycle at module load
     prefs = cfg.prefs
     min_stars = int(prefs.get("min_stars") or 20)
     max_age = int(prefs.get("max_age_days") or 30)
@@ -32,6 +39,16 @@ def default_queries(cfg: Config) -> list[dict[str, str]]:
     topics = [str(x) for x in (prefs.get("topics") or []) if str(x).strip()]
     for t in topics[:3]:
         base.append({"q": f"topic:{t} created:>{since} stars:>{min_stars}", "label": f"#{t}"})
+
+    # Chosen interest categories -> their GitHub topics as queries.
+    for iid in (prefs.get("interests") or [])[:3]:
+        it = _rec.INTEREST_BY_ID.get(str(iid))
+        if not it:
+            continue
+        t = (it["topics"] or [None])[0]
+        if t:
+            base.append({"q": f"topic:{t} stars:>{min_stars} pushed:>{since} sort:stars",
+                         "label": f"兴趣：{it['label']}"})
     return base
 
 

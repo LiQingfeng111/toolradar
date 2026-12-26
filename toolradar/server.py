@@ -21,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import collect, db, detail, downloads, matcher, paths, recommend, scheduler, updates as _updates
+from . import collect, db, detail, downloads, matcher, paths, recommend, scheduler, search as _search, updates as _updates
 from .github import GitHubClient, GitHubError, normalize_search_item
 
 
@@ -188,6 +188,14 @@ class Handler(BaseHTTPRequestHandler):
                                                  force=q.get("force") == "1"))
             elif path == "/api/config":
                 self._json(_public_config(cfg))
+            elif path == "/api/search":
+                text = (q.get("q") or "").strip()
+                try:
+                    lim = int(q.get("limit") or 30)
+                except ValueError:
+                    lim = 30
+                rows = _search.search(text, limit=min(lim, 100), conn=conn)
+                self._json({"items": rows, "total": len(rows)})
             elif path == "/api/profile":
                 prof = recommend.build_profile(conn, cfg.data)
                 prof["top_topics"] = sorted(prof["topic_w"].items(), key=lambda kv: -kv[1])[:12]
@@ -245,6 +253,25 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _record_impressions(self, conn, items: list[dict[str, Any]]) -> None:
+        """Record today's exposures (for the 'seen but not clicked' signal)."""
+        day = time.strftime("%Y-%m-%d")
+        now = db.now_iso()
+        for it in items or []:
+            full = it.get("full_name")
+            if not full:
+                continue
+            try:
+                conn.execute(
+                    "INSERT OR IGNORE INTO impressions(full_name, day, shown_at) VALUES(?,?,?)",
+                    (full, day, now))
+            except Exception:
+                pass
+        try:
+            conn.commit()
+        except Exception:
+            pass
+
     def _feed_replenish(self, cfg: Config) -> None:
         """Fetch one lightweight batch in the background (fire-and-forget)
         to feed the endless stream; the current page request never waits for
@@ -300,6 +327,7 @@ class Handler(BaseHTTPRequestHandler):
             res = recommend.recommend_feed(conn, cfg.data, sort="profile", limit=limit,
                                            offset=offset, seen=seen, search=search)
             res["items"] = [_repo_out(r) for r in res["items"]]
+            self._record_impressions(conn, res["items"])
             self._json(res)
             return
         if sort == "random":
@@ -311,6 +339,7 @@ class Handler(BaseHTTPRequestHandler):
             res = recommend.recommend_feed(conn, cfg.data, sort="random", limit=limit,
                                            offset=offset, seen=seen, search=search)
             res["items"] = [_repo_out(r) for r in res["items"]]
+            self._record_impressions(conn, res["items"])
             self._json(res)
             return
         sql = "SELECT * FROM repos WHERE dismissed=0 AND archived=0 AND fork=0"
@@ -361,7 +390,9 @@ class Handler(BaseHTTPRequestHandler):
         # even if the user reloads the feed with the same `seen` set)
         rows = [r for r in rows if r["full_name"] not in seen]
         page = rows[offset:offset + limit]
-        self._json({"items": [_repo_out(r) for r in page], "offset": offset + len(page),
+        out_items = [_repo_out(r) for r in page]
+        self._record_impressions(conn, out_items)
+        self._json({"items": out_items, "offset": offset + len(page),
                     "total": len(rows), "sort": sort,
                     "has_more": offset + len(page) < len(rows)})
 
@@ -410,7 +441,17 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"started": ok})
         elif path == "/api/config":
             self._update_config(cfg, body)
-            self._json(_public_config(cfg))
+            # Saving a preference means "next fetch should follow it": kick a
+            # background discovery run when the request carries `refetch`.
+            started = False
+            if body.get("refetch"):
+                try:
+                    started = STATE["runner"].start(cfg)
+                except Exception:
+                    started = False
+            out = _public_config(cfg)
+            out["refetch_started"] = started
+            self._json(out)
         elif path == "/api/favorites":
             full = body.get("full_name", "")
             conn = db.connect()

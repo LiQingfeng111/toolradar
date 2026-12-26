@@ -316,11 +316,37 @@ def build_profile(conn, cfg_data: dict[str, Any]) -> dict[str, Any]:
     for l in blocked_langs:
         lang_w.pop(l, None)
 
+    # Weak negative signal: a repo shown in the feed that the user never
+    # clicked/favorited/downloaded is slightly less useful. This is the
+    # impression-based counterpart to KuaiRand's "exposed but not clicked"
+    # negative, kept weak (0.05) because exposure is noisy (the user may
+    # simply not have scrolled that far).
+    impressions: dict[str, int] = {}
+    try:
+        for row in conn.execute("SELECT full_name, COUNT(*) c FROM impressions GROUP BY full_name"):
+            impressions[row["full_name"]] = row["c"]
+    except Exception:
+        pass
+    engaged = {r["full_name"] for r in conn.execute(
+        "SELECT DISTINCT full_name FROM feedback WHERE action IN ('favorite','download','view','dwell')")}
+    for full, cnt in impressions.items():
+        if full in engaged:
+            continue
+        r = repo_of(full)
+        if not r:
+            continue
+        w = -0.05 * min(cnt, 5)
+        topics = [t for t in (r.get("topics") or []) if t not in TOPIC_STOPLIST]
+        n = max(1, len(topics)) ** 0.5
+        for t in topics:
+            topic_w[t] = topic_w.get(t, 0.0) + w / n
+
     max_t = max([1.0] + [v for v in topic_w.values() if v > 0])
     max_l = max([1.0] + [v for v in lang_w.values() if v > 0])
     return {
         "topic_w": topic_w, "lang_w": lang_w, "max_t": max_t, "max_l": max_l,
         "blocked_topics": blocked_topics, "blocked_langs": blocked_langs,
+        "impressions": impressions,
     }
 
 
