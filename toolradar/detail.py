@@ -69,8 +69,17 @@ def refresh_detail(full_name: str, cfg: Config, force: bool = False) -> dict[str
             conn.execute("UPDATE repos SET release_cached=?, release_fetched_at=? WHERE full_name=?",
                          (json.dumps(rel, ensure_ascii=False), db.now_iso(), full_name))
             conn.commit()
-        return {"repo": db.get_repo(conn, full_name), "readme": readme,
-                "readme_error": readme_error, "release": rel, "fetched_at": db.now_iso()}
+        repo = db.get_repo(conn, full_name)
+        summary = (repo or {}).get("summary") or ""
+        if not summary and _summary_enabled(cfg) and readme:
+            summary = _translate_summary(readme, cfg) or ""
+            if summary:
+                conn.execute("UPDATE repos SET summary=? WHERE full_name=?", (summary, full_name))
+                conn.commit()
+                repo["summary"] = summary
+        return {"repo": repo, "readme": readme,
+                "readme_error": readme_error, "release": rel, "fetched_at": db.now_iso(),
+                "summary": summary}
     finally:
         conn.close()
 
@@ -100,3 +109,57 @@ def _epoch(iso: str | None) -> float:
         return time.mktime(time.strptime(iso[:19], "%Y-%m-%dT%H:%M:%S"))
     except Exception:
         return 0.0
+
+
+# ---------------------------------------------------------------------------
+# Optional Chinese summary (issue #6). Off unless an endpoint is configured:
+#   translate.url    e.g. https://<your-endpoint>/v1/chat/completions
+#   translate.model
+#   translate.api_key
+# The summary is written to repos.summary so cards and the matcher can reuse
+# it; with no config nothing happens (the "no API" guarantee holds).
+# ---------------------------------------------------------------------------
+
+def _summary_enabled(cfg: Config) -> bool:
+    c = cfg.data.get("translate") or {}
+    return bool((c.get("url") or "").strip() and (c.get("model") or "").strip())
+
+
+def _translate_summary(readme: str, cfg: Config, limit: int = 1000) -> str:
+    import json as _json
+    import urllib.request
+    c = cfg.data.get("translate") or {}
+    url = (c.get("url") or "").strip()
+    model = (c.get("model") or "").strip()
+    if not url or not model:
+        return ""
+    text = (readme or "").strip()[:limit]
+    if not text:
+        return ""
+    payload = _json.dumps({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "用简洁的中文概括这个 GitHub 项目是做什么的、适合谁用，120 字以内。"},
+            {"role": "user", "content": text},
+        ],
+        "temperature": 0.2,
+        "max_tokens": 300,
+    }).encode("utf-8")
+    try:
+        req = urllib.request.Request(url, data=payload, headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + (c.get("api_key") or ""),
+        })
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = _json.loads(resp.read().decode("utf-8"))
+        choices = data.get("choices") or []
+        if choices:
+            msg = (choices[0].get("message") or {}).get("content") or ""
+            return msg.strip()[:600]
+        # OpenAI-compatible /embeddings style? fall back to a raw "summary" field
+        if isinstance(data.get("summary"), str):
+            return data["summary"].strip()[:600]
+    except Exception:
+        return ""
+    return ""
+

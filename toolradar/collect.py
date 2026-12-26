@@ -122,6 +122,17 @@ def run_discovery(cfg: Config | None = None, progress: dict | None = None) -> di
                     continue
                 if db.upsert_repo(conn, repo):
                     added += 1
+        # Second source: Hacker News front page links to GitHub repos. One
+        # extra HTTP call (no key), merged into the same table with dedupe.
+        if progress is not None:
+            progress["stage"] = "Hacker News 补充"
+        try:
+            from . import hn as _hn
+            hn_res = _hn.discover(cfg, client, limit=30)
+            added += hn_res.get("added", 0)
+            fetched += hn_res.get("fetched", 0)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"hn: {e}")
             conn.commit()
         scored = recommend.recompute(conn, cfg.data)
         today = time.strftime("%Y-%m-%d")

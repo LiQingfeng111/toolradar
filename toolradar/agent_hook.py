@@ -76,6 +76,11 @@ def main(argv: list[str] | None = None) -> int:
         i = argv.index("--config")
         which = argv[i + 1] if i + 1 < len(argv) else "all"
         return print_config(which)
+    # The hook is opt-in: without TOOLRADAR_HOOK=1 it prints nothing, so
+    # installing the snippet never changes normal agent behavior.
+    import os
+    if os.environ.get("TOOLRADAR_HOOK") not in ("1", "true", "yes"):
+        return 0
     text = " ".join(a for a in argv if not a.startswith("--"))
     if not text and not sys.stdin.isatty():
         try:

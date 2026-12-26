@@ -167,28 +167,35 @@ def _try_fetch(url: str, dest: Path, progress: Any = None, cancel: threading.Eve
 def download_asset(full_name: str, asset: dict[str, Any], cfg: Config,
                    dest_dir: Path | None = None, progress: Any = None,
                    cancel: threading.Event | None = None) -> dict[str, Any]:
-    """Download one asset, trying mirrors. Returns download record."""
+    """Download one asset, trying mirrors.
+
+    Returns a record that always includes `attempts`: one entry per URL that
+    was tried, with its origin (direct / mirror), the URL and the failure
+    reason. That is what makes "why did the download fail" answerable in the
+    UI (issue #5) instead of a single opaque error.
+    """
     base = dest_dir or Path(cfg.target_dir) / full_name.replace("/", "__")
     base.mkdir(parents=True, exist_ok=True)
     name = Path(asset["name"]).name  # never trust a path from API
     dest = base / name
-    urls = [asset["browser_download_url"]]
+    urls = [("direct", asset["browser_download_url"])]
     if cfg.data.get("mirror_enabled"):
         for prefix in cfg.data.get("mirror_prefixes") or []:
-            urls.append(prefix.rstrip("/") + "/" + asset["browser_download_url"])
+            urls.append((prefix.rstrip("/"), prefix.rstrip("/") + "/" + asset["browser_download_url"]))
+    attempts: list[dict[str, Any]] = []
     last_err = ""
-    for u in urls:
+    for origin, u in urls:
         if progress:
             progress(-1, 0, u)
         ok, err = _try_fetch(u, dest, progress=progress, cancel=cancel)
         if ok:
-            # sanity: HTML error page saved as binary
             if dest.stat().st_size < 4096:
                 try:
                     head = dest.read_bytes()[:512].lower()
                     if b"<html" in head or b"<!doctype" in head:
                         last_err = "服务器返回了 HTML 错误页"
                         dest.unlink(missing_ok=True)
+                        attempts.append({"origin": origin, "url": u, "ok": False, "error": last_err})
                         continue
                 except Exception:
                     pass
@@ -196,11 +203,15 @@ def download_asset(full_name: str, asset: dict[str, Any], cfg: Config,
             if sha and _sha256_file(dest).lower() != sha.lower():
                 dest.unlink(missing_ok=True)
                 last_err = "SHA-256 校验失败"
+                attempts.append({"origin": origin, "url": u, "ok": False, "error": last_err})
                 continue
+            attempts.append({"origin": origin, "url": u, "ok": True, "error": ""})
             return {"path": str(dest), "size": dest.stat().st_size, "sha256": _sha256_file(dest),
-                    "url": u, "error": ""}
+                    "url": u, "error": "", "attempts": attempts}
         last_err = err
-    return {"path": "", "size": 0, "sha256": "", "url": "", "error": last_err or "下载失败"}
+        attempts.append({"origin": origin, "url": u, "ok": False, "error": err})
+    return {"path": "", "size": 0, "sha256": "", "url": "", "error": last_err or "下载失败",
+            "attempts": attempts}
 
 
 # auto-generated hints -------------------------------------------------------
@@ -529,7 +540,7 @@ def trigger(full_name: str, kind: str, cfg: Config, asset_name: str = "",
                 conn.execute("UPDATE downloads SET status='failed', error=?, finished_at=? WHERE id=?",
                              (res["error"], db.now_iso(), dl_id))
                 conn.commit()
-                return {"ok": False, "error": res["error"]}
+                return {"ok": False, "error": res["error"], "attempts": res.get("attempts") or []}
             conn.execute(
                 "UPDATE downloads SET status='done', local_path=?, size=?, sha256=?, finished_at=? WHERE id=?",
                 (res["path"], res["size"], res["sha256"], db.now_iso(), dl_id),

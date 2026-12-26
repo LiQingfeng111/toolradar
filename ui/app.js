@@ -451,15 +451,21 @@ async function renderSettings() {
     el('div', { class: 'grid2' },
       el('div', { class: 'field' }, el('label', { text: '每日推荐数量' }), el('input', { type: 'number', id: 'pref-limit', value: c.daily_limit ?? 60 })),
       el('div', { class: 'field' }, el('label', { text: '每天几点抓取（0-23）' }), el('input', { type: 'number', id: 'pref-hour', value: c.daily_hour ?? 9 }))),
+    el('div', { class: 'field' }, el('label', { text: '下载镜像前缀（每行一个，留空 = 直连）' }),
+      el('textarea', { id: 'pref-mirrors', rows: '3', style: { fontFamily: 'Consolas, monospace', fontSize: '12px' } },
+        (c.mirror_prefixes || []).join('\n'))),
     el('button', { class: 'btn primary', onclick: savePrefs }, '保存偏好'));
   box.appendChild(left); box.appendChild(right); main.appendChild(box);
 }
 async function savePrefs() {
   const split = (s) => s.split(/[,，]/).map(x => x.trim()).filter(Boolean);
+  const mirrors = (document.getElementById('pref-mirrors')?.value || '')
+    .split(/\n/).map(x => x.trim()).filter(Boolean);
   const res = await api('/api/config', { json: {
     refetch: true,
     daily_limit: parseInt(document.getElementById('pref-limit').value || '60', 10),
     daily_hour: parseInt(document.getElementById('pref-hour').value || '9', 10),
+    mirror_prefixes: mirrors,
     prefs: { languages: split(document.getElementById('pref-langs').value), topics: split(document.getElementById('pref-topics').value),
       min_stars: parseInt(document.getElementById('pref-stars').value || '20', 10), max_age_days: parseInt(document.getElementById('pref-age').value || '30', 10) } } });
   toast(res.refetch_started ? '已保存偏好，正在按偏好抓取…' : '已保存偏好');
@@ -551,6 +557,7 @@ async function renderReaderPanel() {
       !r.preview_image ? el('div', { class: 'reader-cover-fallback', text: r.full_name }) : null);
     const body = el('div', { class: 'reader-body' });
     if (r.description) body.appendChild(el('p', { class: 'reader-desc', text: r.description }));
+    if (d.summary) body.appendChild(el('div', { class: 'hint-box' }, el('div', { text: d.summary })));
     // Direct downloads inside the reader: the recommended release asset
     // (or, when there is no release, the source bundle). No modal hop.
     const assets = ((rel.assets || [])).filter(a => !a.meta);
@@ -600,6 +607,7 @@ async function openDetailInner(fullName, force) {
         r.pushed_at ? el('span', { text: '更新 ' + r.pushed_at.slice(0, 10) }) : null)),
     closeButton()));
   if (r.description) root.appendChild(el('p', { text: r.description }));
+  if (d.summary) root.appendChild(el('div', { class: 'hint-box' }, el('div', { class: 'section-title', style: { margin: '0 0 4px' } }, '中文摘要（AI 可选，已配置翻译源）'), el('div', { text: d.summary })));
   if (r.downloaded_at) root.appendChild(el('div', { class: 'hint-box' }, el('div', { text: '已下载到：' + (r.download_path || '') })));
   root.appendChild(el('div', { class: 'section-title' }, '安装包（Releases）'));
   if (rel.error) root.appendChild(el('div', { class: 'muted', text: '读取 Release 失败：' + rel.error }));
@@ -676,7 +684,17 @@ function startDownload(fullName, kind, asset) {
                 el('div', { class: 'btn-primary-row' }, el('button', { class: 'btn sm', onclick: () => window.chrome?.webview?.postMessage('open-downloads') }, '打开下载目录')))] : [])));
             box.appendChild(el('div', { class: 'btn-primary-row' }, el('button', { class: 'btn', onclick: () => { closeModal(); refreshUpdateBadge(); } }, '关闭')));
           } else {
-            box.innerHTML = ''; box.appendChild(el('h2', {}, '下载失败')); box.appendChild(el('p', { text: s.result.error || '未知错误' })); box.appendChild(closeButton());
+            box.innerHTML = ''; box.appendChild(el('h2', {}, '下载失败')); box.appendChild(el('p', { text: s.result.error || '未知错误' }));
+            const atts = s.result.attempts || [];
+            if (atts.length) {
+              box.appendChild(el('div', { class: 'section-title' }, '尝试过的地址（镜像按顺序回退）'));
+              for (const a of atts) {
+                box.appendChild(el('div', { class: 'asset-row' + (a.ok ? ' reco' : '') },
+                  el('div', {}, el('div', { class: 'mono', text: a.url }),
+                    el('div', { class: 'muted', text: (a.ok ? '成功' : '失败') + (a.error ? ' · ' + a.error : '') }))));
+              }
+            }
+            box.appendChild(closeButton());
           }
         }
       } catch (e) { clearInterval(timer); line.textContent = '状态查询失败：' + e.message; }
