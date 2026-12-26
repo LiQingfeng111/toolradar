@@ -329,21 +329,25 @@ function repoCard(r) {
   const owner = (r.owner || (r.full_name || '').split('/')[0]);
   const initial = owner.slice(0, 1).toUpperCase();
   return el('div', { class: 'card' },
-    el('div', { class: 'card__cover', style: { background: cov.bg }, onclick: () => openDetail(r.full_name) },
-      el('div', { class: 'bgtext', text: r.name || r.full_name }),
+    el('div', { class: 'card__cover', style: { background: cov.bg }, onclick: () => openReader('feed', r.full_name) },
+      r.preview_image
+        ? el('img', { class: 'cover-img', src: r.preview_image, alt: r.name || r.full_name, loading: 'lazy' })
+        : el('div', { class: 'bgtext', text: r.name || r.full_name }),
       grid,
       r.language ? el('span', { class: 'badge-lang', text: r.language }) : null,
       el('span', { class: 'stars', text: '★ ' + fmtStars(r.stars) })
     ),
     el('div', { class: 'card__body' },
-      el('div', { class: 'avatar', style: { background: cov.bg }, text: initial }),
+      r.avatar_url
+        ? el('img', { class: 'avatar', src: r.avatar_url, alt: owner, loading: 'lazy' })
+        : el('div', { class: 'avatar', style: { background: cov.bg }, text: initial }),
       el('div', { class: 'card__text' },
-        el('div', { class: 'card__title', title: r.full_name, onclick: () => openDetail(r.full_name), text: r.name || r.full_name }),
+        el('div', { class: 'card__title', title: r.full_name, onclick: () => openReader('feed', r.full_name), text: r.name || r.full_name }),
         el('div', { class: 'card__desc', text: r.description || '（无描述）' }),
         el('div', { class: 'card__meta' }, owner + ' · ' + timeAgo(r.pushed_at)),
         interestReason ? el('span', { class: 'reason', text: interestReason }) : null,
         el('div', { class: 'btn-primary-row' },
-          el('button', { class: 'btn sm primary', onclick: () => openDetail(r.full_name) }, '查看 / 下载'),
+          el('button', { class: 'btn sm primary', onclick: () => openReader('feed', r.full_name) }, '查看 / 下载'),
           el('button', { class: 'btn sm', onclick: async () => {
             await api('/api/favorites', { json: { full_name: r.full_name, on: true } });
             toast('已收藏'); refreshStatus();
@@ -462,6 +466,112 @@ async function savePrefs() {
   refreshStatus();
 }
 
+// ---------- swipe reader (TikTok / B站-style vertical scroll) ----------
+// Open from a feed card: full-screen stacked panels, wheel / arrow / touch
+// swipe moves to the next repo without going back to the grid. `state.reader`
+// keeps the queue and index.
+const reader = { items: [], index: 0, root: null };
+
+async function openReader(source, fullName) {
+  reader.items = state.feed.items.map(r => r.full_name);
+  reader.index = Math.max(0, reader.items.indexOf(fullName));
+  if (reader.items.length === 0) reader.items = [fullName];
+  const mask = el('div', { class: 'reader-mask' });
+  reader.root = el('div', { class: 'reader' });
+  const hint = el('div', { class: 'reader-hint' }, '↑ ↓ 滑动 / 滚轮 / 方向键切换 · Esc 关闭');
+  const closer = el('button', { class: 'reader-close', title: '关闭', onclick: closeReader }, '×');
+  mask.appendChild(reader.root);
+  mask.appendChild(hint);
+  mask.appendChild(closer);
+  const mr = document.getElementById('modal-root');
+  mr.innerHTML = ''; mr.appendChild(mask);
+  await renderReaderPanel();
+  mask.addEventListener('wheel', (e) => {
+    if (Math.abs(e.deltaY) < 30) return;
+    const panel = document.querySelector('.reader-panel');
+    if (panel) {
+      const atBottom = panel.scrollTop + panel.clientHeight >= panel.scrollHeight - 8;
+      const atTop = panel.scrollTop <= 2;
+      // Inside a long README, first let the panel scroll; only switch when
+      // there is nowhere left to scroll (scroll-snap feel).
+      if (e.deltaY > 0 && !atBottom) return;
+      if (e.deltaY < 0 && !atTop) return;
+    }
+    e.preventDefault();
+    if (reader._lock) return;
+    reader._lock = true;
+    setTimeout(() => { reader._lock = false; }, 420);
+    if (e.deltaY > 0) readerNext(); else readerPrev();
+  }, { passive: false });
+  // touch swipe
+  let ty = 0;
+  mask.addEventListener('touchstart', (e) => { ty = e.touches[0].clientY; }, { passive: true });
+  mask.addEventListener('touchend', (e) => {
+    const dy = e.changedTouches[0].clientY - ty;
+    if (Math.abs(dy) > 60) { if (dy < 0) readerNext(); else readerPrev(); }
+  }, { passive: true });
+  document.addEventListener('keydown', readerKeyHandler);
+  startDwellTracking(fullName);
+}
+function readerKeyHandler(e) {
+  if (!document.querySelector('.reader-mask')) { document.removeEventListener('keydown', readerKeyHandler); return; }
+  if (e.key === 'ArrowDown' || e.key === 'PageDown' || e.key === ' ') { e.preventDefault(); readerNext(); }
+  else if (e.key === 'ArrowUp' || e.key === 'PageUp') { e.preventDefault(); readerPrev(); }
+  else if (e.key === 'Escape') closeReader();
+}
+function readerNext() {
+  if (reader.index + 1 >= reader.items.length) { toast('已经是最后一个'); return; }
+  reader.index += 1; renderReaderPanel();
+}
+function readerPrev() {
+  if (reader.index <= 0) { toast('已经是第一个'); return; }
+  reader.index -= 1; renderReaderPanel();
+}
+async function renderReaderPanel() {
+  if (!reader.root) return;
+  const full = reader.items[reader.index];
+  reader.root.innerHTML = '';
+  const loading = el('div', { class: 'reader-panel reader-loading' }, el('span', { class: 'spin' }), ' 加载中…');
+  reader.root.appendChild(loading);
+  try {
+    const d = await api('/api/detail?full_name=' + encodeURIComponent(full) + '&force=0');
+    const r = d.repo || {}; const rel = d.release || {};
+    const bg = r.preview_image ? `url(${r.preview_image})` : '';
+    reader.root.innerHTML = '';
+    const panel = el('div', { class: 'reader-panel' });
+    const head = el('div', { class: 'reader-head' },
+      el('div', { class: 'reader-title' }, el('h2', {}, r.full_name || full)),
+      el('div', { class: 'reader-meta' },
+        r.language ? el('span', { class: 'chip', text: r.language }) : null,
+        el('span', { text: '★ ' + fmtStars(r.stars) }),
+        el('span', { text: 'fork ' + fmtStars(r.forks) }),
+        r.pushed_at ? el('span', { text: timeAgo(r.pushed_at) }) : null,
+        el('span', { class: 'muted', text: `第 ${reader.index + 1} / ${reader.items.length} 个` })));
+    const cover = el('div', { class: 'reader-cover', style: bg ? { backgroundImage: bg } : {} },
+      !r.preview_image ? el('div', { class: 'reader-cover-fallback', text: r.full_name }) : null);
+    const body = el('div', { class: 'reader-body' });
+    if (r.description) body.appendChild(el('p', { class: 'reader-desc', text: r.description }));
+    body.appendChild(el('div', { class: 'reader-actions' },
+      el('button', { class: 'btn primary', onclick: () => openDetail(full) }, '下载 / 详情'),
+      el('a', { class: 'btn', href: r.html_url, target: '_blank' }, 'GitHub ↗'),
+      el('button', { class: 'btn', onclick: readerNext }, '下一个 ↓')));
+    body.appendChild(el('div', { class: 'section-title' }, 'README'));
+    if (d.readme_html) body.appendChild(el('div', { class: 'readme md reader-readme', html: d.readme_html }));
+    else body.appendChild(el('pre', { class: 'readme reader-readme', text: (d.readme || '').slice(0, 40000) || '（无 README）' }));
+    panel.appendChild(head); panel.appendChild(cover); panel.appendChild(body);
+    reader.root.appendChild(panel);
+    startDwellTracking(full);
+  } catch (e) {
+    reader.root.innerHTML = '';
+    reader.root.appendChild(el('div', { class: 'reader-panel reader-loading' }, '加载失败：' + e.message));
+  }
+}
+function closeReader() {
+  document.removeEventListener('keydown', readerKeyHandler);
+  const mr = document.getElementById('modal-root'); mr.innerHTML = '';
+  stopDwellTracking();
+}
+
 // ---------- detail modal ----------
 async function openDetail(fullName) {
   showModal(el('div', { class: 'modal' }, el('div', { class: 'empty' }, el('span', { class: 'spin' }), ' 加载中…')));
@@ -499,8 +609,12 @@ async function openDetailInner(fullName, force) {
     el('button', { class: 'btn', onclick: () => startDownload(fullName, 'source', '') }, '下载源码并生成使用说明'),
     el('button', { class: 'btn ghost', onclick: () => openDetailInner(fullName, true).catch(e => toast(e.message)) }, '刷新'),
     el('a', { class: 'btn ghost', href: r.html_url, target: '_blank' }, '在 GitHub 打开 ↗')));
-  root.appendChild(el('div', { class: 'section-title' }, 'README（原文）'));
-  root.appendChild(el('pre', { class: 'readme', text: (d.readme || '').slice(0, 60000) || (d.readme_error ? '读取失败：' + d.readme_error : '（无 README）') }));
+  root.appendChild(el('div', { class: 'section-title' }, 'README'));
+  if (d.readme_html) {
+    root.appendChild(el('div', { class: 'readme md' , html: d.readme_html }));
+  } else {
+    root.appendChild(el('pre', { class: 'readme', text: (d.readme || '').slice(0, 60000) || (d.readme_error ? '读取失败：' + d.readme_error : '（无 README）') }));
+  }
   showModal(root);
   startDwellTracking(fullName);
 }
@@ -611,3 +725,4 @@ if (inShell) {
   const statusEl = document.getElementById('status');
   if (statusEl) statusEl.appendChild(el('button', { class: 'pill', onclick: () => window.chrome.webview.postMessage('open-downloads') }, '打开下载目录'));
 }
+

@@ -45,6 +45,18 @@ def refresh_detail(full_name: str, cfg: Config, force: bool = False) -> dict[str
                 conn.commit()
                 repo["readme_cached"] = readme
 
+        # social preview image (og:image) — fetched at most once per repo
+        if not repo.get("preview_image"):
+            try:
+                img = _fetch_preview_image(full_name)
+                if img:
+                    conn.execute("UPDATE repos SET preview_image=? WHERE full_name=?",
+                                 (img, full_name))
+                    conn.commit()
+                    repo["preview_image"] = img
+            except Exception:
+                pass
+
         # release assets (cached ~10 min)
         rel = None
         if repo.get("release_cached"):
@@ -61,6 +73,24 @@ def refresh_detail(full_name: str, cfg: Config, force: bool = False) -> dict[str
                 "readme_error": readme_error, "release": rel, "fetched_at": db.now_iso()}
     finally:
         conn.close()
+
+
+def _fetch_preview_image(full_name: str) -> str:
+    """GitHub renders a social preview image per repo; read og:image from the
+    public repo page (no API quota). Returns "" on failure."""
+    import re
+    import urllib.request
+    try:
+        req = urllib.request.Request(f"https://github.com/{full_name}",
+                                     headers={"User-Agent": "ToolRadar/0.8"})
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            html = resp.read(200_000).decode("utf-8", "ignore")
+        m = re.search(r'<meta\s+property="og:image"\s+content="([^"]+)"', html)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return ""
 
 
 def _epoch(iso: str | None) -> float:

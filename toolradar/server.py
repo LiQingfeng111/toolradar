@@ -184,8 +184,19 @@ class Handler(BaseHTTPRequestHandler):
                     r = detail.refresh_detail(full, cfg, force=q.get("force") == "1")
                 self._json(r)
             elif path == "/api/detail":
-                self._json(detail.refresh_detail(q.get("full_name", ""), cfg,
-                                                 force=q.get("force") == "1"))
+                full = q.get("full_name", "")
+                d = detail.refresh_detail(full, cfg, force=q.get("force") == "1")
+                # Render the README markdown to safe HTML for the UI (the raw
+                # markdown stays available as `readme`).
+                try:
+                    from .readme_render import render_markdown
+                    repo = d.get("repo") or {}
+                    d["readme_html"] = render_markdown(
+                        d.get("readme") or "", full,
+                        repo.get("default_branch") or "main")
+                except Exception:
+                    d["readme_html"] = ""
+                self._json(d)
             elif path == "/api/config":
                 self._json(_public_config(cfg))
             elif path == "/api/search":
@@ -684,6 +695,10 @@ def _repo_out(r: dict[str, Any]) -> dict[str, Any]:
     r.pop("readme_cached", None)
     r.pop("release_cached", None)
     r.pop("hints", None)
+    # Cover art: prefer the repo's social preview image, else the owner
+    # avatar, else the generated cover (client-side) — the UI decides.
+    r["avatar_url"] = r.get("avatar_url") or ""
+    r["preview_image"] = r.get("preview_image") or ""
     # Cover design inputs for the UI (language colour + deterministic seed).
     try:
         r["cover"] = recommend.cover_seed(r.get("full_name", ""))

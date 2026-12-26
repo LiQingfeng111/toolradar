@@ -49,7 +49,9 @@ CREATE TABLE IF NOT EXISTS repos (
     download_path TEXT DEFAULT '',
     hints TEXT DEFAULT '[]',       -- serialized hints.json when downloaded
     dismissed INTEGER DEFAULT 0,
-    metadata_refreshed_at TEXT DEFAULT ''  -- last star/activity refresh from GitHub
+    metadata_refreshed_at TEXT DEFAULT '', -- last star/activity refresh from GitHub
+    avatar_url TEXT DEFAULT '',            -- owner avatar from GitHub
+    preview_image TEXT DEFAULT ''          -- og:image / social preview (nullable)
 );
 CREATE INDEX IF NOT EXISTS idx_repos_rec ON repos(rec_date);
 CREATE INDEX IF NOT EXISTS idx_repos_score ON repos(score);
@@ -130,6 +132,10 @@ def init() -> None:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(repos)")}
         if "metadata_refreshed_at" not in cols:
             conn.execute("ALTER TABLE repos ADD COLUMN metadata_refreshed_at TEXT DEFAULT ''")
+        if "avatar_url" not in cols:
+            conn.execute("ALTER TABLE repos ADD COLUMN avatar_url TEXT DEFAULT ''")
+        if "preview_image" not in cols:
+            conn.execute("ALTER TABLE repos ADD COLUMN preview_image TEXT DEFAULT ''")
         conn.commit()
     finally:
         conn.close()
@@ -157,7 +163,9 @@ def upsert_repo(conn: sqlite3.Connection, r: dict[str, Any]) -> bool:
         conn.execute(
             """UPDATE repos SET description=?, language=?, stars=?, forks=?, open_issues=?,
                    topics=?, license=?, pushed_at=?, updated_at=?, archived=?, fork=?,
-                   homepage=?, last_seen=?
+                   homepage=?, last_seen=?,
+                   avatar_url=CASE WHEN ?<>'' THEN ? ELSE avatar_url END,
+                   preview_image=CASE WHEN ?<>'' THEN ? ELSE preview_image END
                WHERE full_name=?""",
             (
                 r.get("description") or "", r.get("language") or "",
@@ -165,15 +173,19 @@ def upsert_repo(conn: sqlite3.Connection, r: dict[str, Any]) -> bool:
                 topics_json, r.get("license", ""), r.get("pushed_at", ""),
                 r.get("updated_at", ""), int(bool(r.get("archived"))),
                 int(bool(r.get("fork"))), r.get("homepage") or "",
-                now_iso(), full,
+                now_iso(),
+                r.get("avatar_url") or "", r.get("avatar_url") or "",
+                r.get("preview_image") or "", r.get("preview_image") or "",
+                full,
             ),
         )
         return False
     conn.execute(
         """INSERT INTO repos (full_name, name, owner, description, language, html_url, stars,
                forks, open_issues, topics, license, created_at, pushed_at, updated_at,
-               archived, fork, homepage, default_branch, first_seen, last_seen)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               archived, fork, homepage, default_branch, first_seen, last_seen,
+               avatar_url, preview_image)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             full, r.get("name") or full.split("/")[-1], r.get("owner") or full.split("/")[0],
             r.get("description") or "", r.get("language") or "", r.get("html_url") or "",
@@ -181,6 +193,7 @@ def upsert_repo(conn: sqlite3.Connection, r: dict[str, Any]) -> bool:
             r.get("license", ""), r.get("created_at", ""), r.get("pushed_at", ""),
             r.get("updated_at", ""), int(bool(r.get("archived"))), int(bool(r.get("fork"))),
             r.get("homepage") or "", r.get("default_branch") or "main", now_iso(), now_iso(),
+            r.get("avatar_url") or "", r.get("preview_image") or "",
         ),
     )
     return True

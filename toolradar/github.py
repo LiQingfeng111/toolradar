@@ -174,6 +174,7 @@ def normalize_search_item(item: dict[str, Any]) -> dict[str, Any]:
         "full_name": item.get("full_name", ""),
         "name": item.get("name", ""),
         "owner": owner,
+        "avatar_url": (item.get("owner") or {}).get("avatar_url") or "",
         "description": item.get("description") or "",
         "language": item.get("language") or "",
         "html_url": item.get("html_url") or "",
