@@ -14,7 +14,7 @@ const TOKEN = (location.hash.match(/token=([^&]+)/) || [])[1]
 const state = {
   view: 'explore',
   channel: 'foryou',           // foryou | week | month | i:<id>
-  sort: 'rising',              // rising | new | stars | profile
+  sort: 'rising',              // rising | new | stars | profile | random
   interval: null,
   feed: { items: [], seen: new Set(), offset: 0, hasMore: true, loading: false, query: '' },
   config: null,
@@ -254,8 +254,25 @@ function resetFeed() {
   if (f.end) f.end.textContent = '';
 }
 async function refreshFeed() {
-  resetFeed();
+  // "换一批" must actually produce a *different* batch. A plain reset would
+  // return the same first page, and advancing `offset` with the current
+  // `seen` set yields nothing once the pool is exhausted. The fix: keep the
+  // seen set (so old cards never come back), but when nothing new is left,
+  // ask the server to replenish (background pull) and use a fresh shuffle
+  // (sort=random) so the batch is different anyway.
+  const f = state.feed;
+  const before = f.items.length;
+  f.items = []; f.offset = 0; f.hasMore = true;
+  if (f.grid) f.grid.innerHTML = '';
+  if (f.end) f.end.textContent = '';
   await loadFeedPage();
+  if (f.items.length === 0) {
+    // pool exhausted for this ordering: switch to a shuffled pull
+    state.sort = 'random';
+    f.hasMore = true; f.offset = 0;
+    await loadFeedPage();
+    renderExplore();
+  }
   toast('已换一批');
 }
 function channelParams() {
