@@ -21,7 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import collect, db, detail, downloads, matcher, paths, recommend, scheduler
+from . import collect, db, detail, downloads, matcher, paths, recommend, scheduler, updates as _updates
+from .github import GitHubClient, GitHubError, normalize_search_item
 
 
 def refresh_quota(cfg: Config) -> dict[str, Any]:
@@ -166,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
         conn = db.connect()
         try:
             if path == "/api/health":
-                self._json({"ok": True, "version": "0.1.0", "token_source": cfg.token_source(),
+                self._json({"ok": True, "version": "0.3.0", "token_source": cfg.token_source(),
                             "home": str(paths.home()), "download_dir": cfg.target_dir,
                             "running": bool(STATE.get("runner") and STATE["runner"].status()["running"]),
                             "scheduler": STATE.get("scheduler").state if STATE.get("scheduler") else {},
@@ -198,6 +199,20 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"items": [_repo_out(r) for r in rows]})
             elif path == "/api/quota-check":
                 self._json({"items": collect.quota_status(cfg), "token_source": cfg.token_source()})
+            elif path == "/api/updates":
+                self._json(_updates.inbox(cfg))
+            elif path == "/api/updates/check":
+                res = _updates.check_all(cfg)
+                res["inbox"] = _updates.inbox(cfg)
+                self._json(res)
+            elif path == "/api/feed":
+                self._feed(conn, cfg, q)
+            elif path == "/api/feed/more":
+                # Pull a fresh batch from GitHub for the current query set and
+                # then serve the next page: keeps the endless feed supplied.
+                started = threading.Thread(target=self._feed_replenish, args=(cfg,), daemon=True)
+                started.start()
+                self._feed(conn, cfg, q)
             elif path == "/api/quota":
                 # Cheap cached rate-limit snapshot for the status bar.
                 q = STATE.get("quota") or {}
@@ -221,6 +236,99 @@ class Handler(BaseHTTPRequestHandler):
                 self._error("not found", 404)
         finally:
             conn.close()
+
+    def _feed_replenish(self, cfg: Config) -> None:
+        """Fetch one lightweight batch in the background (fire-and-forget)
+        to feed the endless stream; the current page request never waits for
+        it. Single-flight guarded per process. Polling is idempotent: if the
+        pool still has items, the client simply advances through them."""
+        if STATE.get("feed_refilling"):
+            return
+        STATE["feed_refilling"] = True
+        try:
+            client = GitHubClient(cfg)
+            conn = db.connect()
+            try:
+                for qq in collect.default_queries(cfg)[:3]:
+                    try:
+                        res = client.search_repositories(qq["q"], per_page=20)
+                    except GitHubError:
+                        continue
+                    for it in (res.get("items") or []):
+                        r = normalize_search_item(it)
+                        if r["full_name"]:
+                            db.upsert_repo(conn, r)
+                    conn.commit()
+                recommend.recompute(conn, cfg.data)
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        finally:
+            STATE["feed_refilling"] = False
+
+    def _feed(self, conn, cfg: Config, q: dict[str, str]) -> None:
+        """Explore feed: infinite-scroll style discovery.
+
+        The UI passes a cursor (offset) and gets the next page ordered by
+        "heat" (recent + rising), deduped against what it already saw via
+        `seen` (comma-separated full_names that the client already showed).
+        This is the "刷不完" model: every call returns more than one screen,
+        the client appends, and a `refresh` call re-ranks with fresh data.
+        Ordering signals (all cheap, no LLM):
+          - rising score (stars/day since creation, capped)
+          - absolute stars (mild)
+          - recentness of push
+          - user feedback boost (favorite/download)
+        `sort=rising|new|stars` lets the UI offer tabs; default = rising.
+        """
+        import math
+        sort = q.get("sort", "rising")
+        limit = min(int(q.get("limit") or 24), 60)
+        offset = int(q.get("offset") or 0)
+        seen = {x for x in (q.get("seen") or "").split(",") if x}
+        search = (q.get("search") or "").strip()
+        sql = "SELECT * FROM repos WHERE dismissed=0 AND archived=0 AND fork=0"
+        args: list[Any] = []
+        if search:
+            sql += " AND (full_name LIKE ? OR description LIKE ?)"
+            like = f"%{search}%"
+            args += [like, like]
+        rows = [dict(r) for r in conn.execute(sql, args)]
+        now = time.time()
+
+        def days(ts: str) -> float:
+            try:
+                return max((now - time.mktime(time.strptime(ts[:19], "%Y-%m-%dT%H:%M:%S"))) / 86400, 0.05)
+            except Exception:
+                return 9999.0
+
+        def heat(r):
+            stars = r.get("stars") or 0
+            age = days(r.get("created_at") or "")
+            vel = min(stars / age, 400.0)
+            idle = days(r.get("pushed_at") or "")
+            fresh = 1.0 if idle <= 7 else 0.6 if idle <= 30 else 0.3
+            return vel * 1.0 + math.log10(stars + 1) * 2.0 + fresh
+
+        if sort == "new":
+            rows.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+        elif sort == "stars":
+            rows.sort(key=lambda r: -(r.get("stars") or 0))
+        else:
+            rows.sort(key=heat, reverse=True)
+            # "刷一刷" refresh: /api/feed?refresh=1 moves the top block to
+            # the end so the first screen is different, while every item
+            # still gets served (nothing hidden).
+            if q.get("refresh") == "1" and len(rows) > 8:
+                rows = rows[8:] + rows[:8]
+        # client-side de-dupe: skip already-seen names (keeps paging stable
+        # even if the user reloads the feed with the same `seen` set)
+        rows = [r for r in rows if r["full_name"] not in seen]
+        page = rows[offset:offset + limit]
+        self._json({"items": [_repo_out(r) for r in page], "offset": offset + len(page),
+                    "total": len(rows), "sort": sort,
+                    "has_more": offset + len(page) < len(rows)})
 
     def _recommendations(self, q: dict[str, str]) -> None:
         conn = db.connect()
@@ -295,6 +403,31 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
             recommend.recompute(db.connect(), cfg.data)
             self._json({"ok": True})
+        elif path == "/api/updates/seen":
+            _updates.mark_seen(str(body.get("full_name") or ""))
+            self._json({"ok": True})
+        elif path == "/api/updates/check-one":
+            full = str(body.get("full_name") or "")
+            conn = db.connect()
+            try:
+                row = conn.execute("SELECT * FROM installed WHERE full_name=?", (full,)).fetchone()
+            finally:
+                conn.close()
+            if not row:
+                self._error("not installed", 404)
+                return
+            res = _updates.check_one(dict(row), cfg)
+            conn = db.connect()
+            try:
+                conn.execute(
+                    """UPDATE installed SET last_checked=?, latest_tag=?, announcements=?, update_seen=? WHERE full_name=?""",
+                    (res.get("last_checked", ""), res.get("latest_tag", row["latest_tag"] or ""),
+                     res.get("announcements", row["announcements"] or ""),
+                     0 if res.get("had_update") else row["update_seen"], full))
+                conn.commit()
+            finally:
+                conn.close()
+            self._json(res)
         elif path == "/api/dismiss":
             full = body.get("full_name", "")
             conn = db.connect()

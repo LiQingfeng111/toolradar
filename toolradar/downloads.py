@@ -547,6 +547,9 @@ def trigger(full_name: str, kind: str, cfg: Config, asset_name: str = "",
                          (db.now_iso(), res["path"], json.dumps(hints, ensure_ascii=False), full_name))
             db.record_feedback(conn, full_name, "download")
             conn.commit()
+            from . import updates as _updates
+            _updates.record_installed(full_name, "release", asset.get("name", ""),
+                                      release.get("tag_name", ""), res["path"])
             return {"ok": True, "path": res["path"], "hints": hints, "download_id": dl_id}
         elif kind == "source":
             cur = conn.execute(
@@ -567,6 +570,13 @@ def trigger(full_name: str, kind: str, cfg: Config, asset_name: str = "",
                          (db.now_iso(), str(root), json.dumps(hints, ensure_ascii=False), full_name))
             db.record_feedback(conn, full_name, "download")
             conn.commit()
+            from . import updates as _updates
+            try:
+                sha = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                     capture_output=True, text=True, timeout=15).stdout.strip()[:40]
+            except Exception:
+                sha = ""
+            _updates.record_installed(full_name, "source", "", "", str(root), sha)
             return {"ok": True, "path": str(root), "hints": hints, "download_id": dl_id}
         return {"ok": False, "error": f"未知下载类型: {kind}"}
     except Exception as e:  # noqa: BLE001

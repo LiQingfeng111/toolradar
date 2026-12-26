@@ -87,6 +87,20 @@ CREATE TABLE IF NOT EXISTS runs (
     error TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+-- installed tools = the ones the user actually downloaded, tracked for
+-- "has a newer version" (update inbox). One row per downloaded tool.
+CREATE TABLE IF NOT EXISTS installed (
+    full_name TEXT PRIMARY KEY,
+    kind TEXT DEFAULT '',              -- release | source
+    asset_name TEXT DEFAULT '',
+    tag TEXT DEFAULT '',               -- release tag at download time
+    local_path TEXT DEFAULT '',
+    installed_at TEXT DEFAULT '',
+    last_checked TEXT DEFAULT '',
+    latest_tag TEXT DEFAULT '',
+    announcements TEXT DEFAULT '',     -- cached JSON list of release announcements
+    update_seen INTEGER DEFAULT 0      -- 1 = user already saw this update
+);
 """
 
 

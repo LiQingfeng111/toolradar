@@ -18,6 +18,7 @@ a = Analysis(
         "toolradar.collect", "toolradar.recommend", "toolradar.matcher",
         "toolradar.downloads", "toolradar.detail", "toolradar.github",
         "toolradar.scheduler", "toolradar.playbook", "toolradar.mcp",
+        "toolradar.updates",
     ],
     hookspath=[],
     runtime_hooks=[],
