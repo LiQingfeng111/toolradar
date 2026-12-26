@@ -188,6 +188,14 @@ class Handler(BaseHTTPRequestHandler):
                                                  force=q.get("force") == "1"))
             elif path == "/api/config":
                 self._json(_public_config(cfg))
+            elif path == "/api/profile":
+                prof = recommend.build_profile(conn, cfg.data)
+                prof["top_topics"] = sorted(prof["topic_w"].items(), key=lambda kv: -kv[1])[:12]
+                prof["top_langs"] = sorted(prof["lang_w"].items(), key=lambda kv: -kv[1])[:6]
+                self._json(prof)
+            elif path == "/api/interests":
+                self._json({"items": recommend.INTERESTS,
+                            "selected": (cfg.prefs or {}).get("interests") or []})
             elif path == "/api/stats":
                 self._stats(conn, cfg)
             elif path == "/api/downloads":
@@ -268,19 +276,19 @@ class Handler(BaseHTTPRequestHandler):
             STATE["feed_refilling"] = False
 
     def _feed(self, conn, cfg: Config, q: dict[str, str]) -> None:
-        """Explore feed: infinite-scroll style discovery.
+        """Explore feed — now the Gitube-style profile engine does the ranking.
 
-        The UI passes a cursor (offset) and gets the next page ordered by
-        "heat" (recent + rising), deduped against what it already saw via
-        `seen` (comma-separated full_names that the client already showed).
-        This is the "刷不完" model: every call returns more than one screen,
-        the client appends, and a `refresh` call re-ranks with fresh data.
-        Ordering signals (all cheap, no LLM):
-          - rising score (stars/day since creation, capped)
-          - absolute stars (mild)
-          - recentness of push
-          - user feedback boost (favorite/download)
-        `sort=rising|new|stars` lets the UI offer tabs; default = rising.
+        sort=profile  -> personal feed (affinity 50% + popularity 25% +
+                         freshness 15% + jitter), diversified (same owner /
+                         language / source not adjacent). Requires a profile:
+                         interests in settings or feedback history.
+        sort=rising   -> star velocity ("what is hot right now", no profile)
+        sort=new      -> newest created_at
+        sort=stars    -> most starred
+
+        Paging semantics unchanged: the client passes `offset` and a `seen`
+        set, and appends. `refresh=1` rotates the first block so "刷一刷"
+        shows something different.
         """
         import math
         sort = q.get("sort", "rising")
@@ -288,12 +296,28 @@ class Handler(BaseHTTPRequestHandler):
         offset = int(q.get("offset") or 0)
         seen = {x for x in (q.get("seen") or "").split(",") if x}
         search = (q.get("search") or "").strip()
+        if sort == "profile":
+            res = recommend.recommend_feed(conn, cfg.data, sort="profile", limit=limit,
+                                           offset=offset, seen=seen, search=search)
+            res["items"] = [_repo_out(r) for r in res["items"]]
+            self._json(res)
+            return
         sql = "SELECT * FROM repos WHERE dismissed=0 AND archived=0 AND fork=0"
         args: list[Any] = []
         if search:
             sql += " AND (full_name LIKE ? OR description LIKE ?)"
             like = f"%{search}%"
             args += [like, like]
+        try:
+            days_window = int(q.get("days") or 0)
+        except ValueError:
+            days_window = 0
+        if days_window > 0:
+            # Channel windows ("本周新星" = 7, "本月热门" = 30) filter by creation
+            # date on full_name-independent ISO strings (stored as YYYY-MM-DD...).
+            cutoff = time.strftime("%Y-%m-%d", time.localtime(time.time() - days_window * 86400))
+            sql += " AND created_at >= ?"
+            args.append(cutoff)
         rows = [dict(r) for r in conn.execute(sql, args)]
         now = time.time()
 
@@ -526,6 +550,11 @@ def _repo_out(r: dict[str, Any]) -> dict[str, Any]:
     r.pop("readme_cached", None)
     r.pop("release_cached", None)
     r.pop("hints", None)
+    # Cover design inputs for the UI (language colour + deterministic seed).
+    try:
+        r["cover"] = recommend.cover_seed(r.get("full_name", ""))
+    except Exception:
+        r["cover"] = {"seed": 0, "colors": {}}
     return r
 
 
